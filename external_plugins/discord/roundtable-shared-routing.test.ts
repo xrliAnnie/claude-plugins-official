@@ -69,6 +69,44 @@ describe("parseSharedRoundtableRouting (pure, snowflake-only)", () => {
 	});
 });
 
+const DR = "1567707434057728101"; // a real Discord snowflake (19 digits)
+
+describe("parseSharedRoundtableRouting — FLY-6555 decisionChannelId", () => {
+	test("both snowflakes survive", () => {
+		expect(
+			parseSharedRoundtableRouting(JSON.stringify({ channelId: RT, decisionChannelId: DR })),
+		).toEqual({ channelId: RT, decisionChannelId: DR });
+	});
+
+	test("decisionChannelId alone is kept (channelId stays absent)", () => {
+		expect(parseSharedRoundtableRouting(JSON.stringify({ decisionChannelId: DR }))).toEqual({
+			decisionChannelId: DR,
+		});
+	});
+
+	test("trims whitespace around a valid decisionChannelId", () => {
+		expect(
+			parseSharedRoundtableRouting(JSON.stringify({ channelId: RT, decisionChannelId: ` ${DR} ` })),
+		).toEqual({ channelId: RT, decisionChannelId: DR });
+	});
+
+	test("non-snowflake / non-string decisionChannelId is dropped, channelId stays", () => {
+		for (const bad of ["abc", "123", "", 1567707434057728101, null, ["x"]]) {
+			const out = parseSharedRoundtableRouting(
+				JSON.stringify({ channelId: RT, decisionChannelId: bad }),
+			);
+			expect(out).toEqual({ channelId: RT });
+		}
+	});
+
+	test("token-shaped extra fields are still dropped next to decisionChannelId", () => {
+		const out = parseSharedRoundtableRouting(
+			JSON.stringify({ channelId: RT, decisionChannelId: DR, botToken: "leak", DISCORD_BOT_TOKEN: "x" }),
+		);
+		expect(Object.keys(out).sort()).toEqual(["channelId", "decisionChannelId"]);
+	});
+});
+
 // fake injectable IO: records the path read, throws a chosen error, or returns text.
 function fakeIO(opts: { text?: string; error?: { code?: string } }) {
 	const calls: string[] = [];
@@ -131,6 +169,24 @@ describe("loadSharedRoundtableRouting (IO + env precedence + warnings)", () => {
 		const { io } = fakeIO({ text: JSON.stringify({ channelId: "abc" }) });
 		const out = loadSharedRoundtableRouting({}, io, (m) => warns.push(m));
 		expect(out).toEqual({});
+		expect(warns.length).toBe(1);
+	});
+});
+
+describe("loadSharedRoundtableRouting — FLY-6555 decisionChannelId passthrough", () => {
+	test("file with both ids → both returned, no warn", () => {
+		const warns: string[] = [];
+		const { io } = fakeIO({ text: JSON.stringify({ channelId: RT, decisionChannelId: DR }) });
+		const out = loadSharedRoundtableRouting({}, io, (m) => warns.push(m));
+		expect(out).toEqual({ channelId: RT, decisionChannelId: DR });
+		expect(warns).toEqual([]);
+	});
+
+	test("file with only decisionChannelId keeps the existing no-channelId warning", () => {
+		const warns: string[] = [];
+		const { io } = fakeIO({ text: JSON.stringify({ decisionChannelId: DR }) });
+		const out = loadSharedRoundtableRouting({}, io, (m) => warns.push(m));
+		expect(out).toEqual({ decisionChannelId: DR });
 		expect(warns.length).toBe(1);
 	});
 });

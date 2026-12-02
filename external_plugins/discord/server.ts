@@ -62,6 +62,8 @@ import {
   resolveRoundtableInboundChatId,
   roundtableParentReplyHint,
   isRoundtableTopicThread,
+  isDecisionRoomThread,
+  decideDecisionRoomThreadHandling,
   createThreadBudgetStore,
   decideTopicThreadHandling,
   seedThreadBudget,
@@ -881,6 +883,30 @@ async function gate(msg: Message): Promise<GateResult> {
   const requireMention = policy.requireMention ?? true
   if (groupAllowFrom.length > 0 && !groupAllowFrom.includes(senderId)) {
     return { action: 'drop' }
+  }
+  // FLY-6555: a #decision-room slow-round thread is opened by the owning Lead's bot, so the
+  // Discord thread `owner_id` (a local field — no REST probe, no budget) says who hears the
+  // founder directly. Owner: no @ needed; any other Lead: @ only; bots: @ only. Needs the
+  // FLY-6462 mention-only group for the parent (checked above), so without it this still drops.
+  if (
+    RT_CFG &&
+    msg.channel.isThread() &&
+    isDecisionRoomThread(
+      { isThread: true, parentId: msg.channel.parentId ?? null },
+      RT_CFG,
+    )
+  ) {
+    const botUserId = client.user?.id ?? ''
+    const decision = decideDecisionRoomThreadHandling({
+      authorIsSelf: msg.author.id === botUserId,
+      authorIsBot: msg.author.bot,
+      isExplicitMention: await isMentioned(
+        msg,
+        resolveGroupMentionPatterns(policy, access),
+      ),
+      isOwner: botUserId !== '' && msg.channel.ownerId === botUserId,
+    })
+    return decision.handle ? { action: 'deliver', access } : { action: 'drop' }
   }
   // FLY-314 Part(b): inside a roundtable TOPIC THREAD, members may continue the
   // discussion WITHOUT being @-mentioned, bounded by the anti-loop budget. ALL
