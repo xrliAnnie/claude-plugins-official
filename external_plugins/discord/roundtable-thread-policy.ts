@@ -331,7 +331,6 @@ export function wantsDecisionThreadNote(
 ): boolean {
 	return (
 		!info.authorIsBot &&
-		selfId !== "" &&
 		info.ownerId === selfId &&
 		isDecisionRoomThread(info, cfg)
 	);

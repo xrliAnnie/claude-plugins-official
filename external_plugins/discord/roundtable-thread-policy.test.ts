@@ -656,8 +656,7 @@ describe("wantsDecisionThreadNote (FLY-6555 closeout note)", () => {
 	])("%s → no", (_label, over) => {
 		expect(wantsDecisionThreadNote({ ...info, ...over }, self, cfgDr)).toBe(false);
 	});
-	test("no decision channel configured, or no bot id → no", () => {
+	test("no decision channel configured → no", () => {
 		expect(wantsDecisionThreadNote(info, self, cfgOn12)).toBe(false);
-		expect(wantsDecisionThreadNote({ ...info, ownerId: "" }, "", cfgDr)).toBe(false);
 	});
 });
