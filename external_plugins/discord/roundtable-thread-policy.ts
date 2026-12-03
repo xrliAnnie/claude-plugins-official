@@ -314,6 +314,29 @@ export function decideDecisionRoomThreadHandling(input: {
 	return { handle: input.isOwner || input.isExplicitMention };
 }
 
+/**
+ * FLY-6555 — does this message need the closeout note? Only the founder's side (a human)
+ * in a decision-room thread this bot OWNS: that is the message the Bridge no longer
+ * relays itself. PURE.
+ */
+export function wantsDecisionThreadNote(
+	info: {
+		isThread: boolean;
+		parentId: string | null;
+		ownerId: string | null;
+		authorIsBot: boolean;
+	},
+	selfId: string,
+	cfg: RoundtableConfig,
+): boolean {
+	return (
+		!info.authorIsBot &&
+		selfId !== "" &&
+		info.ownerId === selfId &&
+		isDecisionRoomThread(info, cfg)
+	);
+}
+
 /** Opaque per-thread budget store (process-local; cleared on restart = safe side:
  * a restart returns the thread to mention-required until a fresh human/@ reset). */
 export interface ThreadBudgetStore {

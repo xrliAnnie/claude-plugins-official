@@ -15,7 +15,7 @@ const compiled = new Bun.Transpiler({ loader: "ts" }).transformSync(body);
 describe("choice A server wiring", () => {
   test("human parent topics include the source reply reference instruction in model input", () => {
     const start = source.indexOf("  const originalContent = msg.content");
-    const snippet = source.slice(start, source.indexOf("\n  const inboundMeta", start));
+    const snippet = source.slice(start, source.indexOf("\n  // FLY-6555 closeout note", start));
     const compiled = new Bun.Transpiler({ loader: "ts" }).transformSync(snippet);
     const render = new Function("msg", "atts", "RT_CFG", "roundtableParentReplyHint", `${compiled}; return content`);
     const message = { id: "123", channelId: "parent", content: "Original founder topic", author: { bot: false }, reference: null, channel: { isThread: () => false } };
@@ -394,5 +394,34 @@ describe("FLY-6555 real gate() — decision-room thread owner rule", () => {
     const gate = build(accessWith({ rt: { requireMention: true, allowFrom: [] } }), probe);
     expect((await gate(threadMsg({ parentId: "rt", ownerId: other }))).action).toBe("deliver");
     expect(probe.calls).toBe(1);
+  });
+});
+
+describe("FLY-6555 server wiring of the closeout note", () => {
+  const body = source.slice(source.indexOf("  // FLY-6555 closeout note"), source.indexOf("\n  const inboundMeta"));
+  const run = new Function("RT_CFG", "msg", "client", "content", "wantsDecisionThreadNote", "fetchDecisionThreadNote",
+    `return (async () => { ${new Bun.Transpiler({ loader: "ts" }).transformSync(`async function wiring() { ${body}; return inboundText }`)}; return wiring() })()`);
+  const msg = { channelId: "T1", author: { bot: false }, channel: { isThread: () => true, parentId: "dr", ownerId: "me" } };
+  const client = { user: { id: "me" } };
+
+  test("appends the Bridge note when the policy asks for it, and only then", async () => {
+    const seen: unknown[] = [];
+    const wants = (info: unknown, selfId: string) => { seen.push([info, selfId]); return true; };
+    expect(await run({}, msg, client, "她的话", wants, async (id: string) => `附注 ${id}`)).toBe("她的话\n\n附注 T1");
+    expect(seen[0]).toEqual([{ isThread: true, parentId: "dr", ownerId: "me", authorIsBot: false }, "me"]);
+    let fetched = 0;
+    expect(await run({}, msg, client, "她的话", () => false, async () => { fetched++; return "x"; })).toBe("她的话");
+    expect(await run(undefined, msg, client, "她的话", () => true, async () => { fetched++; return "x"; })).toBe("她的话");
+    expect(fetched).toBe(0);
+  });
+
+  test("no note from the Bridge leaves the message as she wrote it", async () => {
+    expect(await run({}, msg, client, "她的话", () => true, async () => null)).toBe("她的话");
+  });
+
+  test("both delivery paths carry the same text", () => {
+    const after = source.slice(source.indexOf("  const inboundMeta"));
+    expect(after).toContain("text: inboundText,");
+    expect(after).toContain("content: inboundText,");
   });
 });

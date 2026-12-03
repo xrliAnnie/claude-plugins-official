@@ -64,6 +64,7 @@ import {
   isRoundtableTopicThread,
   isDecisionRoomThread,
   decideDecisionRoomThreadHandling,
+  wantsDecisionThreadNote,
   createThreadBudgetStore,
   decideTopicThreadHandling,
   seedThreadBudget,
@@ -75,6 +76,7 @@ import {
   shouldStripRoundtableReplyTo,
   type RoundtableConfig,
 } from './roundtable-thread-policy'
+import { fetchDecisionThreadNote } from './decision-thread-note'
 import { loadSharedRoundtableRouting } from './roundtable-shared-routing'
 import {
   GatewayHealthMonitor,
@@ -1887,13 +1889,31 @@ async function handleInbound(msg: Message, origin: 'live' | 'catchup'): Promise<
   const originalContent = msg.content || (atts.length > 0 ? '(attachment)' : '')
   const replyHint = RT_CFG ? roundtableParentReplyHint({ channelId: msg.channelId, messageId: msg.id, isThread: msg.channel.isThread(), parentId: msg.channel.isThread() ? msg.channel.parentId ?? null : null, authorBot: msg.author.bot, referencedMessageId: msg.reference?.messageId, content: msg.content }, RT_CFG) : undefined
   const content = replyHint ? `${originalContent}\n\n${replyHint}` : originalContent
+  // FLY-6555 closeout note: the founder's words in a slow-round thread this bot owns carry
+  // the Bridge's note about the asks waiting there; without it nothing tells the Lead to close them.
+  const decisionNote =
+    RT_CFG &&
+    msg.channel.isThread() &&
+    wantsDecisionThreadNote(
+      {
+        isThread: true,
+        parentId: msg.channel.parentId ?? null,
+        ownerId: msg.channel.ownerId,
+        authorIsBot: msg.author.bot,
+      },
+      client.user?.id ?? '',
+      RT_CFG,
+    )
+      ? await fetchDecisionThreadNote(msg.channelId)
+      : null
+  const inboundText = decisionNote ? `${content}\n\n${decisionNote}` : content
   const inboundMeta = {
     messageId: msg.id,
     originChannelId: msg.channelId,
     authorId: msg.author.id,
     authorName: msg.author.username,
     ts: msg.createdAt.toISOString(),
-    text: content,
+    text: inboundText,
     attachments: deliveryAttachments,
   }
   const routingMeta: RejectedRoutingMeta = {
@@ -1971,7 +1991,7 @@ async function handleInbound(msg: Message, origin: 'live' | 'catchup'): Promise<
     mcp.notification({
       method: 'notifications/claude/channel',
       params: {
-        content,
+        content: inboundText,
         meta: {
           chat_id,
           message_id: msg.id,

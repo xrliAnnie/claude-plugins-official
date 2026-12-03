@@ -27,6 +27,7 @@ import {
 	DEFAULT_ROUNDTABLE_THREAD_BUDGET,
 	isDecisionRoomThread,
 	decideDecisionRoomThreadHandling,
+	wantsDecisionThreadNote,
 	type RoundtableConfig,
 } from "./roundtable-thread-policy";
 
@@ -636,5 +637,27 @@ describe("decideDecisionRoomThreadHandling (FLY-6555 owner rule)", () => {
 						decideDecisionRoomThreadHandling({ authorIsSelf: false, authorIsBot, isExplicitMention, isOwner }).handle,
 					).toBe(want);
 				}
+	});
+});
+
+describe("wantsDecisionThreadNote (FLY-6555 closeout note)", () => {
+	const cfgDr: RoundtableConfig = { ...cfgOn12, decisionChannelId: DR };
+	const self = "100000000000000001";
+	const info = { isThread: true, parentId: DR, ownerId: self, authorIsBot: false };
+	test("the founder in a decision thread this bot owns → yes", () => {
+		expect(wantsDecisionThreadNote(info, self, cfgDr)).toBe(true);
+	});
+	test.each([
+		["a bot author", { authorIsBot: true }],
+		["a thread owned by another bot (mentioned in)", { ownerId: "100000000000000002" }],
+		["an unknown owner", { ownerId: null }],
+		["a roundtable thread", { parentId: RT }],
+		["the decision channel top level", { isThread: false, parentId: null }],
+	])("%s → no", (_label, over) => {
+		expect(wantsDecisionThreadNote({ ...info, ...over }, self, cfgDr)).toBe(false);
+	});
+	test("no decision channel configured, or no bot id → no", () => {
+		expect(wantsDecisionThreadNote(info, self, cfgOn12)).toBe(false);
+		expect(wantsDecisionThreadNote({ ...info, ownerId: "" }, "", cfgDr)).toBe(false);
 	});
 });
