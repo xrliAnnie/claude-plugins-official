@@ -25,6 +25,9 @@ import {
 	rememberRoundtableRedirect,
 	shouldStripRoundtableReplyTo,
 	DEFAULT_ROUNDTABLE_THREAD_BUDGET,
+	isDecisionRoomThread,
+	decideDecisionRoomThreadHandling,
+	wantsDecisionThreadNote,
 	type RoundtableConfig,
 } from "./roundtable-thread-policy";
 
@@ -551,5 +554,121 @@ describe("rememberRoundtableRedirect / shouldStripRoundtableReplyTo — FLY-314 
 		});
 		expect(map.get("T1")!.has("real")).toBe(true);
 		expect(map.get("T1")!.size).toBe(1);
+	});
+});
+
+// ──────────────────────────────────────────────────────────────────────
+// FLY-6555 — Decision Room slow-round threads: the thread OWNER receives the
+// founder's words directly. Pure seams (server.ts gate() is thin glue).
+// ──────────────────────────────────────────────────────────────────────
+const DR = "1567707434057728101"; // #decision-room parent channel id
+
+describe("loadRoundtableConfig — FLY-6555 decisionChannelId", () => {
+	test("routing decisionChannelId is carried onto the config", () => {
+		const c = loadRoundtableConfig({}, { channelId: RT, decisionChannelId: DR });
+		expect(c?.channelId).toBe(RT);
+		expect(c?.decisionChannelId).toBe(DR);
+	});
+	test("trimmed; blank → not set", () => {
+		expect(loadRoundtableConfig({}, { channelId: RT, decisionChannelId: ` ${DR} ` })?.decisionChannelId).toBe(DR);
+		expect(loadRoundtableConfig({}, { channelId: RT, decisionChannelId: "  " })?.decisionChannelId).toBeUndefined();
+		expect(loadRoundtableConfig({}, { channelId: RT })?.decisionChannelId).toBeUndefined();
+	});
+	test("equal to the roundtable channel → not set (the roundtable rules keep that channel)", () => {
+		expect(loadRoundtableConfig({}, { channelId: RT, decisionChannelId: RT })?.decisionChannelId).toBeUndefined();
+	});
+	test("env roundtable channel + routing decisionChannelId → both set (env wins only for channelId)", () => {
+		const c = loadRoundtableConfig({ FLYWHEEL_ROUNDTABLE_CHANNEL_ID: RT }, { decisionChannelId: DR });
+		expect(c?.channelId).toBe(RT);
+		expect(c?.decisionChannelId).toBe(DR);
+	});
+	test("no roundtable channel anywhere → undefined even with a decisionChannelId", () => {
+		expect(loadRoundtableConfig({}, { decisionChannelId: DR })).toBeUndefined();
+	});
+});
+
+describe("isDecisionRoomThread (FLY-6555)", () => {
+	const cfgDr: RoundtableConfig = { ...cfgOn12, decisionChannelId: DR };
+	test("a thread whose parent is the decision channel → true", () => {
+		expect(isDecisionRoomThread({ isThread: true, parentId: DR }, cfgDr)).toBe(true);
+	});
+	test("the decision channel top level (not a thread) → false", () => {
+		expect(isDecisionRoomThread({ isThread: false, parentId: null }, cfgDr)).toBe(false);
+		expect(isDecisionRoomThread({ isThread: false, parentId: DR }, cfgDr)).toBe(false);
+	});
+	test("a roundtable thread → false", () => {
+		expect(isDecisionRoomThread({ isThread: true, parentId: RT }, cfgDr)).toBe(false);
+	});
+	test("a thread under some other channel → false", () => {
+		expect(isDecisionRoomThread({ isThread: true, parentId: "999999999999999999" }, cfgDr)).toBe(false);
+		expect(isDecisionRoomThread({ isThread: true, parentId: null }, cfgDr)).toBe(false);
+	});
+	test("decisionChannelId not configured → false", () => {
+		expect(isDecisionRoomThread({ isThread: true, parentId: DR }, cfgOn12)).toBe(false);
+	});
+});
+
+describe("decideDecisionRoomThreadHandling (FLY-6555 owner rule)", () => {
+	const base = { authorIsSelf: false, authorIsBot: false, isExplicitMention: false, isOwner: false };
+	test("own message → never delivered, even as owner with a mention", () => {
+		expect(decideDecisionRoomThreadHandling({ ...base, authorIsSelf: true, authorIsBot: true, isOwner: true, isExplicitMention: true })).toEqual({ handle: false });
+	});
+	test("human in a thread this bot owns → delivered without @", () => {
+		expect(decideDecisionRoomThreadHandling({ ...base, isOwner: true })).toEqual({ handle: true });
+	});
+	test("human in a thread owned by another bot, no @ → NOT delivered (no member probe, no fallback)", () => {
+		expect(decideDecisionRoomThreadHandling({ ...base })).toEqual({ handle: false });
+	});
+	test("human in a thread owned by another bot, @ this bot → delivered", () => {
+		expect(decideDecisionRoomThreadHandling({ ...base, isExplicitMention: true })).toEqual({ handle: true });
+	});
+	test("bot author without @ → NOT delivered, even when this bot owns the thread", () => {
+		expect(decideDecisionRoomThreadHandling({ ...base, authorIsBot: true, isOwner: true })).toEqual({ handle: false });
+	});
+	test("bot author with @ → delivered", () => {
+		expect(decideDecisionRoomThreadHandling({ ...base, authorIsBot: true, isExplicitMention: true })).toEqual({ handle: true });
+	});
+	test("exhaustive truth table", () => {
+		for (const authorIsBot of [false, true])
+			for (const isExplicitMention of [false, true])
+				for (const isOwner of [false, true]) {
+					const want = authorIsBot ? isExplicitMention : isOwner || isExplicitMention;
+					expect(
+						decideDecisionRoomThreadHandling({ authorIsSelf: false, authorIsBot, isExplicitMention, isOwner }).handle,
+					).toBe(want);
+				}
+	});
+});
+
+describe("wantsDecisionThreadNote (FLY-6555 closeout note)", () => {
+	const cfgDr: RoundtableConfig = { ...cfgOn12, decisionChannelId: DR };
+	const self = "100000000000000001";
+	const founder = "100000000000000009";
+	const info = {
+		isThread: true,
+		parentId: DR,
+		ownerId: self,
+		authorId: founder,
+		authorIsBot: false,
+	};
+	test("the founder in a decision thread this bot owns → yes", () => {
+		expect(wantsDecisionThreadNote(info, self, founder, cfgDr)).toBe(true);
+	});
+	test.each([
+		["a bot author", { authorIsBot: true }],
+		["another human in the thread (the note says founder)", { authorId: "100000000000000007" }],
+		["a thread owned by another bot (mentioned in)", { ownerId: "100000000000000002" }],
+		["an unknown owner", { ownerId: null }],
+		["a roundtable thread", { parentId: RT }],
+		["the decision channel top level", { isThread: false, parentId: null }],
+	])("%s → no", (_label, over) => {
+		expect(wantsDecisionThreadNote({ ...info, ...over }, self, founder, cfgDr)).toBe(false);
+	});
+	test("no decision channel configured → no", () => {
+		expect(wantsDecisionThreadNote(info, self, founder, cfgOn12)).toBe(false);
+	});
+	test("the founder id is unknown (mailbox wiring without DISCORD_OWNER_USER_ID) → no note: the author cannot be vouched for", () => {
+		expect(wantsDecisionThreadNote(info, self, undefined, cfgDr)).toBe(false);
+		expect(wantsDecisionThreadNote({ ...info, authorId: "" }, self, "", cfgDr)).toBe(false);
 	});
 });
