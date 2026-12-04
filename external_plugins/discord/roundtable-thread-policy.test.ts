@@ -643,20 +643,32 @@ describe("decideDecisionRoomThreadHandling (FLY-6555 owner rule)", () => {
 describe("wantsDecisionThreadNote (FLY-6555 closeout note)", () => {
 	const cfgDr: RoundtableConfig = { ...cfgOn12, decisionChannelId: DR };
 	const self = "100000000000000001";
-	const info = { isThread: true, parentId: DR, ownerId: self, authorIsBot: false };
+	const founder = "100000000000000009";
+	const info = {
+		isThread: true,
+		parentId: DR,
+		ownerId: self,
+		authorId: founder,
+		authorIsBot: false,
+	};
 	test("the founder in a decision thread this bot owns → yes", () => {
-		expect(wantsDecisionThreadNote(info, self, cfgDr)).toBe(true);
+		expect(wantsDecisionThreadNote(info, self, founder, cfgDr)).toBe(true);
 	});
 	test.each([
 		["a bot author", { authorIsBot: true }],
+		["another human in the thread (the note says founder)", { authorId: "100000000000000007" }],
 		["a thread owned by another bot (mentioned in)", { ownerId: "100000000000000002" }],
 		["an unknown owner", { ownerId: null }],
 		["a roundtable thread", { parentId: RT }],
 		["the decision channel top level", { isThread: false, parentId: null }],
 	])("%s → no", (_label, over) => {
-		expect(wantsDecisionThreadNote({ ...info, ...over }, self, cfgDr)).toBe(false);
+		expect(wantsDecisionThreadNote({ ...info, ...over }, self, founder, cfgDr)).toBe(false);
 	});
 	test("no decision channel configured → no", () => {
-		expect(wantsDecisionThreadNote(info, self, cfgOn12)).toBe(false);
+		expect(wantsDecisionThreadNote(info, self, founder, cfgOn12)).toBe(false);
+	});
+	test("the founder id is unknown (mailbox wiring without DISCORD_OWNER_USER_ID) → no note: the author cannot be vouched for", () => {
+		expect(wantsDecisionThreadNote(info, self, undefined, cfgDr)).toBe(false);
+		expect(wantsDecisionThreadNote({ ...info, authorId: "" }, self, "", cfgDr)).toBe(false);
 	});
 });

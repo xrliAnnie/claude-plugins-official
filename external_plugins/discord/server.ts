@@ -1899,9 +1899,11 @@ async function handleInbound(msg: Message, origin: 'live' | 'catchup'): Promise<
         isThread: true,
         parentId: msg.channel.parentId ?? null,
         ownerId: msg.channel.ownerId,
+        authorId: msg.author.id,
         authorIsBot: msg.author.bot,
       },
       client.user?.id ?? '',
+      FOUNDER_ID,
       RT_CFG,
     )
       ? await fetchDecisionThreadNote(msg.channelId)

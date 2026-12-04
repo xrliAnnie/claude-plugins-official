@@ -315,22 +315,27 @@ export function decideDecisionRoomThreadHandling(input: {
 }
 
 /**
- * FLY-6555 — does this message need the closeout note? Only the founder's side (a human)
- * in a decision-room thread this bot OWNS: that is the message the Bridge no longer
- * relays itself. PURE.
+ * FLY-6555 — does this message need the closeout note? Only the FOUNDER'S OWN words in a
+ * decision-room thread this bot OWNS: that is the message the Bridge no longer relays itself,
+ * and the note speaks as "the founder said". Another human in the thread, or an unknown
+ * founder id, gets no note. PURE.
  */
 export function wantsDecisionThreadNote(
 	info: {
 		isThread: boolean;
 		parentId: string | null;
 		ownerId: string | null;
+		authorId: string;
 		authorIsBot: boolean;
 	},
 	selfId: string,
+	founderId: string | undefined,
 	cfg: RoundtableConfig,
 ): boolean {
 	return (
 		!info.authorIsBot &&
+		!!founderId &&
+		info.authorId === founderId &&
 		info.ownerId === selfId &&
 		isDecisionRoomThread(info, cfg)
 	);

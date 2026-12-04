@@ -399,24 +399,24 @@ describe("FLY-6555 real gate() — decision-room thread owner rule", () => {
 
 describe("FLY-6555 server wiring of the closeout note", () => {
   const body = source.slice(source.indexOf("  // FLY-6555 closeout note"), source.indexOf("\n  const inboundMeta"));
-  const run = new Function("RT_CFG", "msg", "client", "content", "wantsDecisionThreadNote", "fetchDecisionThreadNote",
+  const run = new Function("RT_CFG", "msg", "client", "content", "wantsDecisionThreadNote", "fetchDecisionThreadNote", "FOUNDER_ID",
     `return (async () => { ${new Bun.Transpiler({ loader: "ts" }).transformSync(`async function wiring() { ${body}; return inboundText }`)}; return wiring() })()`);
-  const msg = { channelId: "T1", author: { bot: false }, channel: { isThread: () => true, parentId: "dr", ownerId: "me" } };
+  const msg = { channelId: "T1", author: { id: "founder", bot: false }, channel: { isThread: () => true, parentId: "dr", ownerId: "me" } };
   const client = { user: { id: "me" } };
 
   test("appends the Bridge note when the policy asks for it, and only then", async () => {
     const seen: unknown[] = [];
-    const wants = (info: unknown, selfId: string) => { seen.push([info, selfId]); return true; };
-    expect(await run({}, msg, client, "她的话", wants, async (id: string) => `附注 ${id}`)).toBe("她的话\n\n附注 T1");
-    expect(seen[0]).toEqual([{ isThread: true, parentId: "dr", ownerId: "me", authorIsBot: false }, "me"]);
+    const wants = (info: unknown, selfId: string, founderId: string) => { seen.push([info, selfId, founderId]); return true; };
+    expect(await run({}, msg, client, "她的话", wants, async (id: string) => `附注 ${id}`, "founder")).toBe("她的话\n\n附注 T1");
+    expect(seen[0]).toEqual([{ isThread: true, parentId: "dr", ownerId: "me", authorId: "founder", authorIsBot: false }, "me", "founder"]);
     let fetched = 0;
-    expect(await run({}, msg, client, "她的话", () => false, async () => { fetched++; return "x"; })).toBe("她的话");
-    expect(await run(undefined, msg, client, "她的话", () => true, async () => { fetched++; return "x"; })).toBe("她的话");
+    expect(await run({}, msg, client, "她的话", () => false, async () => { fetched++; return "x"; }, "founder")).toBe("她的话");
+    expect(await run(undefined, msg, client, "她的话", () => true, async () => { fetched++; return "x"; }, "founder")).toBe("她的话");
     expect(fetched).toBe(0);
   });
 
   test("no note from the Bridge leaves the message as she wrote it", async () => {
-    expect(await run({}, msg, client, "她的话", () => true, async () => null)).toBe("她的话");
+    expect(await run({}, msg, client, "她的话", () => true, async () => null, "founder")).toBe("她的话");
   });
 
   test("both delivery paths carry the same text", () => {
