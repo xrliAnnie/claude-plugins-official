@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { fetchDecisionThreadNote } from "./decision-thread-note";
+import {
+	DECISION_THREAD_FALLBACK_NOTE,
+	fetchDecisionThreadNote,
+} from "./decision-thread-note";
 
 const env = {
 	BRIDGE_URL: "http://localhost:9999",
@@ -32,27 +35,47 @@ describe("FLY-6555 fetchDecisionThreadNote", () => {
 		expect(calls[0]!.init.signal).toBeDefined();
 	});
 
+	test("the Bridge answers that this thread holds none of this Lead's asks → no note", async () => {
+		const { fetchImpl } = fake(() => Response.json({ note: null }));
+		expect(await fetchDecisionThreadNote("T1", env, fetchImpl, () => {})).toBeNull();
+	});
+
+	// Lead ruling on R13-F01 (question a19ce697): the resident rules no longer say to answer in
+	// the own slow thread without @, so a note that could not be fetched is replaced by a fixed one.
 	test.each([["BRIDGE_URL"], ["TEAMLEAD_API_TOKEN"], ["LEAD_ID"], ["PROJECT_NAME"]])(
-		"not wired (%s missing) → no request, no note",
+		"env missing (%s) → no request, the fixed note",
 		async (name) => {
 			const { calls, fetchImpl } = fake(() => Response.json({ note: "附注" }));
-			expect(await fetchDecisionThreadNote("T1", { ...env, [name]: "" }, fetchImpl, () => {})).toBeNull();
+			expect(await fetchDecisionThreadNote("T1", { ...env, [name]: "" }, fetchImpl, () => {})).toBe(
+				DECISION_THREAD_FALLBACK_NOTE,
+			);
 			expect(calls).toEqual([]);
 		},
 	);
 
 	test.each([
-		["a null note", () => Response.json({ note: null })],
-		["a non-string note", () => Response.json({ note: 7 })],
-		["an empty note", () => Response.json({ note: "" })],
-		["a body that is not JSON", () => new Response("nope", { status: 200 })],
+		["a timeout", () => Promise.reject(new DOMException("timed out", "TimeoutError"))],
+		["the Bridge not running (connection refused)", () => Promise.reject(new TypeError("fetch failed"))],
+		["a 503 (Bridge without an API token)", () => new Response("", { status: 503 })],
 		["a 404 (an older Bridge)", () => new Response("", { status: 404 })],
 		["a 500", () => new Response("", { status: 500 })],
-		["a network error", () => Promise.reject(new Error("down"))],
-	])("%s → no note, so the message is still delivered", async (_label, response) => {
-		const logs: string[] = [];
+		["a body that is not JSON", () => new Response("nope", { status: 200 })],
+		["a non-string note", () => Response.json({ note: 7 })],
+		["an empty note", () => Response.json({ note: "" })],
+	])("%s → the fixed note, so the Lead still knows to answer", async (_label, response) => {
 		const { fetchImpl } = fake(response as () => Response);
-		expect(await fetchDecisionThreadNote("T1", env, fetchImpl, (m) => logs.push(m))).toBeNull();
+		expect(await fetchDecisionThreadNote("T1", env, fetchImpl, () => {})).toBe(
+			DECISION_THREAD_FALLBACK_NOTE,
+		);
+	});
+
+	test("the fixed note says to answer without @ here and where the asks and closeout are", () => {
+		expect(DECISION_THREAD_FALLBACK_NOTE).toContain("不是她的话");
+		expect(DECISION_THREAD_FALLBACK_NOTE).toContain("不用 @ 也要回，直接在本串回");
+		expect(DECISION_THREAD_FALLBACK_NOTE).toContain("覆盖 identity 里决定频道只在被 @ 时回");
+		expect(DECISION_THREAD_FALLBACK_NOTE).toContain(
+			"挂着的提问和结单见 runbooks/cross-dept.md 的 decision-room 一节",
+		);
 	});
 
 	test("a failed lookup is logged without the token", async () => {
