@@ -672,3 +672,30 @@ describe("wantsDecisionThreadNote (FLY-6555 closeout note)", () => {
 		expect(wantsDecisionThreadNote({ ...info, authorId: "" }, self, "", cfgDr)).toBe(false);
 	});
 });
+
+describe("FLY-6822 decision room inbound routing", () => {
+	const cfg = { ...cfgOn, decisionChannelId: DR };
+	const info = { channelId: DR, messageId: "M1", isThread: false, parentId: null, authorBot: false };
+	for (const content of ["<@1> 部署方案怎么看", "<@1> 行吗？"]) {
+		test(`confirms the founder's thread for ${content}`, () => {
+			expect(resolveRoundtableInboundChatId({ ...info, content }, cfg)).toEqual({
+				chatId: "M1", sourceMessageId: "M1", routedToThread: true, confirmOnly: true,
+			});
+		});
+	}
+	test("keeps bot posts, human replies, existing threads, roundtable human topics and disabled/unconfigured decision routing unchanged", () => {
+		for (const [overrides, config] of [
+			[{ authorBot: true }, cfg],
+			[{ referencedMessageId: "earlier" }, cfg],
+			[{ isThread: true, channelId: "T1", parentId: DR }, cfg],
+			[{ channelId: RT }, cfg],
+			[{}, cfgOn],
+			[{}, { ...cfg, replyInThread: false }],
+		] as const) {
+			const message = { ...info, ...overrides };
+			expect(resolveRoundtableInboundChatId(message, config)).toEqual({
+				chatId: message.channelId, routedToThread: false,
+			});
+		}
+	});
+});
