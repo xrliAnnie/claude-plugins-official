@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { roundtableParentReplyHint } from "./roundtable-thread-policy";
 import { SelfAuthorFilter, attachSelfAuthorFilter } from "./self-author-filter";
 import { AdmissionMemo, createIntakePipeline } from "./inbound-catchup";
-import { createThreadBudgetStore, decideTopicThreadHandling, isRoundtableTopicThread, seedThreadBudget } from "./roundtable-thread-policy";
+import { createThreadBudgetStore, decideDecisionRoomThreadHandling, decideTopicThreadHandling, isDecisionRoomThread, isRoundtableTopicThread, seedThreadBudget } from "./roundtable-thread-policy";
 
 // Exercise the real server functions without opening Discord or the MCP process.
 const source = readFileSync(new URL("./server.ts", import.meta.url), "utf8");
@@ -15,7 +15,7 @@ const compiled = new Bun.Transpiler({ loader: "ts" }).transformSync(body);
 describe("choice A server wiring", () => {
   test("human parent topics include the source reply reference instruction in model input", () => {
     const start = source.indexOf("  const originalContent = msg.content");
-    const snippet = source.slice(start, source.indexOf("\n  const inboundMeta", start));
+    const snippet = source.slice(start, source.indexOf("\n  // FLY-6555 closeout note", start));
     const compiled = new Bun.Transpiler({ loader: "ts" }).transformSync(snippet);
     const render = new Function("msg", "atts", "RT_CFG", "roundtableParentReplyHint", `${compiled}; return content`);
     const message = { id: "123", channelId: "parent", content: "Original founder topic", author: { bot: false }, reference: null, channel: { isThread: () => false } };
@@ -262,15 +262,20 @@ describe("FLY-5394 F4 real gate() on retry", () => {
   const gateCode = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, source.indexOf("\nasync function isMentioned(", start)));
   const self = "100000000000000001";
   const peer = "100000000000000002";
-  const build = (access: { current: Record<string, unknown> }, budget: ReturnType<typeof createThreadBudgetStore>, memo: AdmissionMemo) =>
+  const build = (access: { current: Record<string, unknown> }, budget: ReturnType<typeof createThreadBudgetStore>, memo: AdmissionMemo,
+    rtCfg: Record<string, unknown> = { channelId: "rt", replyInThread: true, autoContinue: true, budgetN: 1 },
+    probe: { calls: number } = { calls: 0 }) =>
     new Function("loadAccess", "pruneExpired", "saveAccess", "ChannelType", "RT_CFG", "isRoundtableTopicThread", "client",
       "isMentioned", "resolveGroupMentionPatterns", "shouldProbeTopicThreadMembership", "isRoundtableThreadMember",
-      "decideTopicThreadHandling", "rtBudget", "roundtableAdmissions", "randomBytes", `${gateCode}; return gate`)(
+      "decideTopicThreadHandling", "rtBudget", "roundtableAdmissions", "randomBytes",
+      "isDecisionRoomThread", "decideDecisionRoomThreadHandling", `${gateCode}; return gate`)(
       () => access.current, () => false, () => {}, { DM: 1 },
-      { channelId: "rt", replyInThread: true, autoContinue: true, budgetN: 1 }, isRoundtableTopicThread,
+      rtCfg, isRoundtableTopicThread,
       { user: { id: self } },
-      async (msg: { content: string }) => msg.content.includes("<@lead>"), () => [], () => true, async () => true,
-      decideTopicThreadHandling, budget, memo, () => Buffer.from("abc"));
+      async (msg: { content: string }) => msg.content.includes("<@lead>"), () => [], () => true,
+      async () => { probe.calls++; return true; },
+      decideTopicThreadHandling, budget, memo, () => Buffer.from("abc"),
+      isDecisionRoomThread, decideDecisionRoomThreadHandling);
   const msg = (channelId: string, parentId: string | null, content: string) => ({
     id: "900000000000000001", channelId, content, author: { id: peer, bot: true },
     channel: { type: 0, isThread: () => parentId !== null, parentId },
@@ -301,5 +306,122 @@ describe("FLY-5394 F4 real gate() on retry", () => {
     const gate = build(access, createThreadBudgetStore(), memo);
     expect((await gate(msg("core", null, "hi <@lead>"))).action).toBe("deliver");
     expect((await gate(msg("core", null, "hi (edited, no mention)"))).action).toBe("drop");
+  });
+});
+
+describe("FLY-6555 real gate() — decision-room thread owner rule", () => {
+  const start = source.indexOf("async function gate(msg: Message): Promise<GateResult> {");
+  const gateCode = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, source.indexOf("\nasync function isMentioned(", start)));
+  const self = "100000000000000001";
+  const founder = "100000000000000009";
+  const other = "100000000000000002";
+  const cfg = { channelId: "rt", decisionChannelId: "dr", replyInThread: true, autoContinue: true, budgetN: 12 };
+  const accessWith = (groups: Record<string, unknown>) => ({ current: { dmPolicy: "allowlist", allowFrom: [], groups, pending: {} } as Record<string, unknown> });
+  const drGroup = { requireMention: true, allowFrom: [], mentionPatterns: [] };
+  const build = (access: ReturnType<typeof accessWith>, probe = { calls: 0 }, rtCfg: Record<string, unknown> | undefined = cfg) =>
+    new Function("loadAccess", "pruneExpired", "saveAccess", "ChannelType", "RT_CFG", "isRoundtableTopicThread", "client",
+      "isMentioned", "resolveGroupMentionPatterns", "shouldProbeTopicThreadMembership", "isRoundtableThreadMember",
+      "decideTopicThreadHandling", "rtBudget", "roundtableAdmissions", "randomBytes",
+      "isDecisionRoomThread", "decideDecisionRoomThreadHandling", `${gateCode}; return gate`)(
+      () => access.current, () => false, () => {}, { DM: 1 },
+      rtCfg, isRoundtableTopicThread,
+      { user: { id: self } },
+      async (msg: { content: string }) => msg.content.includes("<@lead>"), () => [], () => true,
+      async () => { probe.calls++; return true; },
+      decideTopicThreadHandling, createThreadBudgetStore(), new AdmissionMemo(), () => Buffer.from("abc"),
+      isDecisionRoomThread, decideDecisionRoomThreadHandling);
+  const threadMsg = (opts: { parentId: string | null; ownerId?: string | null; author?: { id: string; bot: boolean }; content?: string }) => ({
+    id: "900000000000000002", channelId: "thread-1", content: opts.content ?? "hello", author: opts.author ?? { id: founder, bot: false },
+    channel: { type: 11, isThread: () => opts.parentId !== null, parentId: opts.parentId, ownerId: opts.ownerId ?? null },
+  });
+
+  test("founder (human) in a decision thread this bot owns → delivered without @, no membership probe", async () => {
+    const probe = { calls: 0 };
+    const gate = build(accessWith({ dr: drGroup }), probe);
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: self }))).action).toBe("deliver");
+    expect(probe.calls).toBe(0);
+  });
+
+  test("founder in a decision thread owned by ANOTHER bot, no @ → dropped (even if this bot is a member)", async () => {
+    const probe = { calls: 0 };
+    const gate = build(accessWith({ dr: drGroup }), probe);
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: other }))).action).toBe("drop");
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: null }))).action).toBe("drop");
+    expect(probe.calls).toBe(0);
+  });
+
+  test("founder @ this bot in a thread owned by another bot → delivered", async () => {
+    const gate = build(accessWith({ dr: drGroup }));
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: other, content: "hi <@lead>" }))).action).toBe("deliver");
+  });
+
+  test("a bot author (claw receipt) in my own decision thread without @ → dropped; with @ → delivered", async () => {
+    const gate = build(accessWith({ dr: drGroup }));
+    const claw = { id: other, bot: true };
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: self, author: claw }))).action).toBe("drop");
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: self, author: claw, content: "<@lead> ping" }))).action).toBe("deliver");
+  });
+
+  test("this bot's own message in its own decision thread → dropped", async () => {
+    const gate = build(accessWith({ dr: drGroup }));
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: self, author: { id: self, bot: true }, content: "<@lead>" }))).action).toBe("drop");
+  });
+
+  test("no FLY-6462 group for the decision channel → dropped before the owner rule", async () => {
+    const gate = build(accessWith({ rt: { requireMention: true, allowFrom: [] } }));
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: self }))).action).toBe("drop");
+  });
+
+  test("group allowFrom still applies in a decision thread", async () => {
+    const gate = build(accessWith({ dr: { ...drGroup, allowFrom: ["100000000000000003"] } }));
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: self }))).action).toBe("drop");
+  });
+
+  test("decision channel top level (not a thread) stays mention-only: no @ → dropped, @ → delivered", async () => {
+    const gate = build(accessWith({ dr: drGroup }));
+    expect((await gate({ ...threadMsg({ parentId: null }), channelId: "dr", channel: { type: 0, isThread: () => false, parentId: null } })).action).toBe("drop");
+    expect((await gate({ ...threadMsg({ parentId: null, content: "<@lead> x" }), channelId: "dr", channel: { type: 0, isThread: () => false, parentId: null } })).action).toBe("deliver");
+  });
+
+  test("decisionChannelId not configured (old routing file) → decision threads keep today's mention-only gate", async () => {
+    const gate = build(accessWith({ dr: drGroup }), { calls: 0 }, { channelId: "rt", replyInThread: true, autoContinue: true, budgetN: 1 });
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: self }))).action).toBe("drop");
+    expect((await gate(threadMsg({ parentId: "dr", ownerId: self, content: "<@lead>" }))).action).toBe("deliver");
+  });
+
+  test("roundtable threads keep the member/budget path (unchanged)", async () => {
+    const probe = { calls: 0 };
+    const gate = build(accessWith({ rt: { requireMention: true, allowFrom: [] } }), probe);
+    expect((await gate(threadMsg({ parentId: "rt", ownerId: other }))).action).toBe("deliver");
+    expect(probe.calls).toBe(1);
+  });
+});
+
+describe("FLY-6555 server wiring of the closeout note", () => {
+  const body = source.slice(source.indexOf("  // FLY-6555 closeout note"), source.indexOf("\n  const inboundMeta"));
+  const run = new Function("RT_CFG", "msg", "client", "content", "wantsDecisionThreadNote", "fetchDecisionThreadNote", "FOUNDER_ID",
+    `return (async () => { ${new Bun.Transpiler({ loader: "ts" }).transformSync(`async function wiring() { ${body}; return inboundText }`)}; return wiring() })()`);
+  const msg = { channelId: "T1", author: { id: "founder", bot: false }, channel: { isThread: () => true, parentId: "dr", ownerId: "me" } };
+  const client = { user: { id: "me" } };
+
+  test("appends the Bridge note when the policy asks for it, and only then", async () => {
+    const seen: unknown[] = [];
+    const wants = (info: unknown, selfId: string, founderId: string) => { seen.push([info, selfId, founderId]); return true; };
+    expect(await run({}, msg, client, "她的话", wants, async (id: string) => `附注 ${id}`, "founder")).toBe("她的话\n\n附注 T1");
+    expect(seen[0]).toEqual([{ isThread: true, parentId: "dr", ownerId: "me", authorId: "founder", authorIsBot: false }, "me", "founder"]);
+    let fetched = 0;
+    expect(await run({}, msg, client, "她的话", () => false, async () => { fetched++; return "x"; }, "founder")).toBe("她的话");
+    expect(await run(undefined, msg, client, "她的话", () => true, async () => { fetched++; return "x"; }, "founder")).toBe("她的话");
+    expect(fetched).toBe(0);
+  });
+
+  test("no note from the Bridge leaves the message as she wrote it", async () => {
+    expect(await run({}, msg, client, "她的话", () => true, async () => null, "founder")).toBe("她的话");
+  });
+
+  test("both delivery paths carry the same text", () => {
+    const after = source.slice(source.indexOf("  const inboundMeta"));
+    expect(after).toContain("text: inboundText,");
+    expect(after).toContain("content: inboundText,");
   });
 });

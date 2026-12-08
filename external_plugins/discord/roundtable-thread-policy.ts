@@ -26,6 +26,9 @@ export interface RoundtableConfig {
 	autoContinue: boolean;
 	/** Per-thread bot-only continuation budget (default DEFAULT_ROUNDTABLE_THREAD_BUDGET). */
 	budgetN: number;
+	/** FLY-6555: the #decision-room channel id (from the shared routing file only). Slow-round
+	 * threads under it are delivered to the thread OWNER; unset = feature off. */
+	decisionChannelId?: string;
 }
 
 /** FLY-676 — default per-thread bot-only anti-loop budget. Raised from 2 → 12 so a natural
@@ -53,7 +56,7 @@ export const DEFAULT_ROUNDTABLE_THREAD_BUDGET = 12;
  * steps, reset only by a human message / new topic. */
 export function loadRoundtableConfig(
 	env: Record<string, string | undefined>,
-	routing?: { channelId?: string },
+	routing?: { channelId?: string; decisionChannelId?: string },
 ): RoundtableConfig | undefined {
 	const channelId =
 		(env.FLYWHEEL_ROUNDTABLE_CHANNEL_ID ?? "").trim() ||
@@ -71,7 +74,16 @@ export function loadRoundtableConfig(
 	);
 	const budgetN =
 		Number.isFinite(rawN) && rawN > 0 ? rawN : DEFAULT_ROUNDTABLE_THREAD_BUDGET;
-	return { channelId, replyInThread, autoContinue, budgetN };
+	// FLY-6555: only the shared (non-token) file carries it; the roundtable channel keeps its
+	// own rules if both ids ever coincide.
+	const decisionChannelId = (routing?.decisionChannelId ?? "").trim();
+	return {
+		channelId,
+		replyInThread,
+		autoContinue,
+		budgetN,
+		...(decisionChannelId && decisionChannelId !== channelId ? { decisionChannelId } : {}),
+	};
 }
 
 /** FLY-569 R1#2 — a GET /channels/{threadId} that returns 200 confirms the thread
@@ -270,6 +282,63 @@ export function isRoundtableTopicThread(
 	cfg: RoundtableConfig,
 ): boolean {
 	return info.isThread && info.parentId === cfg.channelId;
+}
+
+/**
+ * FLY-6555 — is this channel a #decision-room slow-round THREAD (parent = the decision
+ * channel)? PURE. The Bridge opens these threads with the owning Lead's bot, so the
+ * Discord thread `ownerId` names the Lead that should hear the founder directly.
+ */
+export function isDecisionRoomThread(
+	info: { isThread: boolean; parentId: string | null },
+	cfg: RoundtableConfig,
+): boolean {
+	return info.isThread && !!cfg.decisionChannelId && info.parentId === cfg.decisionChannelId;
+}
+
+/**
+ * FLY-6555 — deliver-or-drop for a message inside a decision-room thread (PURE).
+ * Owner rule (no REST probe, no budget): a HUMAN reaches the thread owner without @; any
+ * other Lead needs an explicit @. A BOT author (claw receipts, sibling Leads) only gets
+ * through with an explicit @ — it never wakes the owner on its own, so no bot-only loop.
+ */
+export function decideDecisionRoomThreadHandling(input: {
+	authorIsSelf: boolean;
+	authorIsBot: boolean;
+	isExplicitMention: boolean;
+	/** `msg.channel.ownerId === this bot` (Discord thread `owner_id`, a local field). */
+	isOwner: boolean;
+}): { handle: boolean } {
+	if (input.authorIsSelf) return { handle: false };
+	if (input.authorIsBot) return { handle: input.isExplicitMention };
+	return { handle: input.isOwner || input.isExplicitMention };
+}
+
+/**
+ * FLY-6555 — does this message need the closeout note? Only the FOUNDER'S OWN words in a
+ * decision-room thread this bot OWNS: that is the message the Bridge no longer relays itself,
+ * and the note speaks as "the founder said". Another human in the thread, or an unknown
+ * founder id, gets no note. PURE.
+ */
+export function wantsDecisionThreadNote(
+	info: {
+		isThread: boolean;
+		parentId: string | null;
+		ownerId: string | null;
+		authorId: string;
+		authorIsBot: boolean;
+	},
+	selfId: string,
+	founderId: string | undefined,
+	cfg: RoundtableConfig,
+): boolean {
+	return (
+		!info.authorIsBot &&
+		!!founderId &&
+		info.authorId === founderId &&
+		info.ownerId === selfId &&
+		isDecisionRoomThread(info, cfg)
+	);
 }
 
 /** Opaque per-thread budget store (process-local; cleared on restart = safe side:

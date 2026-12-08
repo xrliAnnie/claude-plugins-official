@@ -24,19 +24,35 @@ import { join } from "path";
 /** Discord snowflake: 15-21 digits. Same guard the Flywheel setup scripts use. */
 const SNOWFLAKE_RE = /^[0-9]{15,21}$/;
 
-/** Pure: parse the shared-config JSON text → at most a benign `{channelId}`.
- * Only a valid Discord snowflake survives; all other fields (incl. anything
- * token-shaped) are dropped. */
-export function parseSharedRoundtableRouting(text: string): { channelId?: string } {
+/** FLY-6555: the benign, snowflake-only shape the shared file may surface. */
+export interface SharedRoundtableRouting {
+	channelId?: string;
+	/** FLY-6555: the #decision-room channel id (slow-round threads under it are owner-routed). */
+	decisionChannelId?: string;
+}
+
+function snowflakeField(raw: unknown, key: string): string | undefined {
+	const v = (raw as Record<string, unknown> | null)?.[key];
+	const id = typeof v === "string" ? v.trim() : "";
+	return SNOWFLAKE_RE.test(id) ? id : undefined;
+}
+
+/** Pure: parse the shared-config JSON text → at most the benign
+ * `{channelId, decisionChannelId}`. Only a valid Discord snowflake survives per
+ * field; all other fields (incl. anything token-shaped) are dropped. */
+export function parseSharedRoundtableRouting(text: string): SharedRoundtableRouting {
 	let raw: unknown;
 	try {
 		raw = JSON.parse(text);
 	} catch {
 		return {};
 	}
-	const id = (raw as { channelId?: unknown } | null)?.channelId;
-	const channelId = typeof id === "string" ? id.trim() : "";
-	return SNOWFLAKE_RE.test(channelId) ? { channelId } : {};
+	const out: SharedRoundtableRouting = {};
+	const channelId = snowflakeField(raw, "channelId");
+	if (channelId) out.channelId = channelId;
+	const decisionChannelId = snowflakeField(raw, "decisionChannelId");
+	if (decisionChannelId) out.decisionChannelId = decisionChannelId;
+	return out;
 }
 
 export interface SharedRoutingIO {
@@ -63,7 +79,7 @@ export function loadSharedRoundtableRouting(
 	warn: (msg: string) => void = (m) => {
 		process.stderr.write(m);
 	},
-): { channelId?: string } {
+): SharedRoundtableRouting {
 	const configured = (env.FLYWHEEL_ROUNDTABLE_CONFIG_FILE ?? "").trim();
 	const explicit = configured.length > 0;
 	const path = explicit ? configured : join(homedir(), ".flywheel", "roundtable.json");

@@ -62,6 +62,9 @@ import {
   resolveRoundtableInboundChatId,
   roundtableParentReplyHint,
   isRoundtableTopicThread,
+  isDecisionRoomThread,
+  decideDecisionRoomThreadHandling,
+  wantsDecisionThreadNote,
   createThreadBudgetStore,
   decideTopicThreadHandling,
   seedThreadBudget,
@@ -73,6 +76,7 @@ import {
   shouldStripRoundtableReplyTo,
   type RoundtableConfig,
 } from './roundtable-thread-policy'
+import { fetchDecisionThreadNote } from './decision-thread-note'
 import { loadSharedRoundtableRouting } from './roundtable-shared-routing'
 import {
   GatewayHealthMonitor,
@@ -881,6 +885,30 @@ async function gate(msg: Message): Promise<GateResult> {
   const requireMention = policy.requireMention ?? true
   if (groupAllowFrom.length > 0 && !groupAllowFrom.includes(senderId)) {
     return { action: 'drop' }
+  }
+  // FLY-6555: a #decision-room slow-round thread is opened by the owning Lead's bot, so the
+  // Discord thread `owner_id` (a local field — no REST probe, no budget) says who hears the
+  // founder directly. Owner: no @ needed; any other Lead: @ only; bots: @ only. Needs the
+  // FLY-6462 mention-only group for the parent (checked above), so without it this still drops.
+  if (
+    RT_CFG &&
+    msg.channel.isThread() &&
+    isDecisionRoomThread(
+      { isThread: true, parentId: msg.channel.parentId ?? null },
+      RT_CFG,
+    )
+  ) {
+    const botUserId = client.user?.id ?? ''
+    const decision = decideDecisionRoomThreadHandling({
+      authorIsSelf: msg.author.id === botUserId,
+      authorIsBot: msg.author.bot,
+      isExplicitMention: await isMentioned(
+        msg,
+        resolveGroupMentionPatterns(policy, access),
+      ),
+      isOwner: botUserId !== '' && msg.channel.ownerId === botUserId,
+    })
+    return decision.handle ? { action: 'deliver', access } : { action: 'drop' }
   }
   // FLY-314 Part(b): inside a roundtable TOPIC THREAD, members may continue the
   // discussion WITHOUT being @-mentioned, bounded by the anti-loop budget. ALL
@@ -1861,13 +1889,33 @@ async function handleInbound(msg: Message, origin: 'live' | 'catchup'): Promise<
   const originalContent = msg.content || (atts.length > 0 ? '(attachment)' : '')
   const replyHint = RT_CFG ? roundtableParentReplyHint({ channelId: msg.channelId, messageId: msg.id, isThread: msg.channel.isThread(), parentId: msg.channel.isThread() ? msg.channel.parentId ?? null : null, authorBot: msg.author.bot, referencedMessageId: msg.reference?.messageId, content: msg.content }, RT_CFG) : undefined
   const content = replyHint ? `${originalContent}\n\n${replyHint}` : originalContent
+  // FLY-6555 closeout note: the founder's words in a slow-round thread this bot owns carry
+  // the Bridge's note about the asks waiting there; without it nothing tells the Lead to close them.
+  const decisionNote =
+    RT_CFG &&
+    msg.channel.isThread() &&
+    wantsDecisionThreadNote(
+      {
+        isThread: true,
+        parentId: msg.channel.parentId ?? null,
+        ownerId: msg.channel.ownerId,
+        authorId: msg.author.id,
+        authorIsBot: msg.author.bot,
+      },
+      client.user?.id ?? '',
+      FOUNDER_ID,
+      RT_CFG,
+    )
+      ? await fetchDecisionThreadNote(msg.channelId)
+      : null
+  const inboundText = decisionNote ? `${content}\n\n${decisionNote}` : content
   const inboundMeta = {
     messageId: msg.id,
     originChannelId: msg.channelId,
     authorId: msg.author.id,
     authorName: msg.author.username,
     ts: msg.createdAt.toISOString(),
-    text: content,
+    text: inboundText,
     attachments: deliveryAttachments,
   }
   const routingMeta: RejectedRoutingMeta = {
@@ -1945,7 +1993,7 @@ async function handleInbound(msg: Message, origin: 'live' | 'catchup'): Promise<
     mcp.notification({
       method: 'notifications/claude/channel',
       params: {
-        content,
+        content: inboundText,
         meta: {
           chat_id,
           message_id: msg.id,
