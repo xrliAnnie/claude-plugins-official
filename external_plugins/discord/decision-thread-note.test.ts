@@ -70,7 +70,9 @@ describe("FLY-6555 fetchDecisionThreadNote", () => {
 	});
 
 	test("the fixed note says to answer without @ here and where the asks and closeout are", () => {
-		expect(DECISION_THREAD_FALLBACK_NOTE).toContain("不是她的话");
+		expect(DECISION_THREAD_FALLBACK_NOTE.split("\n")[0]).toBe(
+			"—— Flywheel 附注（不是她的话；本串附注没取到，这是固定附注）——",
+		);
 		expect(DECISION_THREAD_FALLBACK_NOTE).toContain("不用 @ 也要回，直接在本串回");
 		expect(DECISION_THREAD_FALLBACK_NOTE).toContain("覆盖 identity 里决定频道只在被 @ 时回");
 		expect(DECISION_THREAD_FALLBACK_NOTE).toContain(

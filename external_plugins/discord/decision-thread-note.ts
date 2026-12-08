@@ -14,6 +14,7 @@
  */
 const TIMEOUT_MS = 1500;
 
+// FLY-6819: keep the first-line prefix aligned with flywheel/packages/teamlead/src/bridge/decision-room-answer.ts (DECISION_DIRECT_NOTE_MARK).
 export const DECISION_THREAD_FALLBACK_NOTE = [
 	"—— Flywheel 附注（不是她的话；本串附注没取到，这是固定附注）——",
 	"这是 founder 在你开的 Decision Room 慢轮串里说的话，已直接送到你；不用 @ 也要回，直接在本串回（覆盖 identity 里决定频道只在被 @ 时回）；挂着的提问和结单见 runbooks/cross-dept.md 的 decision-room 一节。",
