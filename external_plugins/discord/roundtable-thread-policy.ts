@@ -267,6 +267,13 @@ export function resolveRoundtableInboundChatId(
 			threadName: deriveRoundtableThreadName(info.content ?? ""),
 		};
 	}
+	// FLY-6822: only confirm the founder's Decision Room thread; Bridge owns creation.
+	if (
+		cfg.replyInThread && !info.isThread && cfg.decisionChannelId &&
+		info.channelId === cfg.decisionChannelId &&
+		info.authorBot === false && !info.referencedMessageId
+	)
+		return { chatId: info.messageId, sourceMessageId: info.messageId, routedToThread: true, confirmOnly: true };
 	return { chatId: info.channelId, routedToThread: false };
 }
 
