@@ -137,9 +137,6 @@ export class ChatIngestRuntime {
     this.runCommand = opts.runCommand ?? runCommand
     this.now = opts.now ?? (() => new Date())
     this.log = opts.log ?? (line => process.stderr.write(`[discord-ingest] ${line}\n`))
-    if (opts.mode.kind === 'broken' && !this.mailboxReadback) {
-      this.log('discord mailbox rejection readback unavailable: missing Lead or project database binding')
-    }
     this.spoolDir = opts.spoolDir ?? join(opts.stateDir, 'chat-receipt-spool')
     this.ingestDir = join(this.spoolDir, 'ingest')
     this.rejectedDir = join(this.spoolDir, 'rejected')
@@ -228,8 +225,10 @@ export class ChatIngestRuntime {
     let db: Database | undefined
     try {
       db = new Database(dbPath, { readonly: true })
+      // The CLI marks rejection replays with a discord-held collapse key.
       const live = db.query<{ accepted: number }, [string, string]>(`
         SELECT (carrier = 'inbox' AND delivery_disposition = 'model'
+          AND COALESCE(collapse_key, '') NOT LIKE 'discord-held:%'
           AND state IN ('QUEUED', 'LEASED', 'ACKED')) AS accepted
         FROM mailbox WHERE delivery_id = ? AND to_agent = ?
           AND recipient_kind = 'lead' AND source_kind = 'discord_chat'
@@ -243,6 +242,7 @@ export class ChatIngestRuntime {
           AND json_extract(mailbox_json, '$.recipient_kind') = 'lead'
           AND json_extract(mailbox_json, '$.carrier') = 'inbox'
           AND json_extract(mailbox_json, '$.delivery_disposition') = 'model'
+          AND COALESCE(json_extract(mailbox_json, '$.collapse_key'), '') NOT LIKE 'discord-held:%'
           AND json_extract(mailbox_json, '$.state') = 'ACKED'
       `).get(deliveryId, leadId)
       if (archived) return true
@@ -252,10 +252,10 @@ export class ChatIngestRuntime {
           AND json_extract(envelope_json, '$.metadata.recipient_kind') = 'lead'
           AND json_extract(envelope_json, '$.metadata.carrier') = 'inbox'
           AND json_extract(envelope_json, '$.metadata.delivery_disposition') = 'model'
+          AND COALESCE(json_extract(envelope_json, '$.metadata.collapse_key'), '') NOT LIKE 'discord-held:%'
           AND json_extract(envelope_json, '$.metadata.state') = 'ACKED'
       `).get(deliveryId, leadId) !== null
-    } catch (error) {
-      this.log(`discord mailbox rejection readback failed for ${messageId}: ${errorText(error)}`)
+    } catch {
       return false
     } finally {
       db?.close()

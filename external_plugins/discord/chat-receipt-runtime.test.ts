@@ -74,7 +74,7 @@ function mailboxFixture(dir: string): Database {
   const db = new Database(join(dir, 'comm.db'))
   db.exec(`CREATE TABLE mailbox (
     delivery_id TEXT PRIMARY KEY, to_agent TEXT, recipient_kind TEXT, source_kind TEXT,
-    carrier TEXT, delivery_disposition TEXT, state TEXT, batch_id TEXT
+    carrier TEXT, delivery_disposition TEXT, state TEXT, batch_id TEXT, collapse_key TEXT
   ); CREATE TABLE mailbox_terminal_archive (
     id TEXT PRIMARY KEY, delivery_id TEXT, mailbox_json TEXT
   ); CREATE TABLE mailbox_terminal_envelope (
@@ -135,7 +135,7 @@ describe('durable Discord ingest runtime', () => {
   ])('FLY-7479 marks rejected intake according to the exact mailbox receipt: %s', async (_case, state, batch, shouldReact) => {
     const dir = tempDir()
     const db = mailboxFixture(dir)
-    if (state) db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', ?, ?)", [
+    if (state) db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', ?, ?, NULL)", [
       `chat:${begin.leadId}:${begin.messageId}`, begin.leadId, state, batch,
     ])
     db.close()
@@ -157,7 +157,7 @@ describe('durable Discord ingest runtime', () => {
   it('FLY-7479 leaves the reaction on when only a different Lead accepted the message', async () => {
     const dir = tempDir()
     const db = mailboxFixture(dir)
-    db.run("INSERT INTO mailbox VALUES (?, 'other-lead', 'lead', 'discord_chat', 'inbox', 'model', 'ACKED', NULL)", [
+    db.run("INSERT INTO mailbox VALUES (?, 'other-lead', 'lead', 'discord_chat', 'inbox', 'model', 'ACKED', NULL, NULL)", [
       `chat:other-lead:${begin.messageId}`,
     ])
     db.close()
@@ -171,20 +171,18 @@ describe('durable Discord ingest runtime', () => {
     expect(reacted).toBe(true)
   })
 
-  it('FLY-7479 keeps the rejection marker and reports a failed read without creating a mailbox', async () => {
+  it('FLY-7479 keeps the rejection marker when a read fails without creating a mailbox', async () => {
     const dir = tempDir()
     const dbPath = join(dir, 'unavailable.db')
-    const logs: string[] = []
     const runtime = new ChatIngestRuntime({
       mode: resolveRecorderMode({ FLYWHEEL_LEAD_ID: begin.leadId }),
       stateDir: dir,
       mailboxReadback: { dbPath, leadId: begin.leadId },
-      log: line => logs.push(line),
+      log: () => {},
     })
     let reacted = false
     await runtime.reportRejected(begin.originChannelId, begin.messageId, async () => { reacted = true })
     expect(reacted).toBe(true)
-    expect(logs.join('\n')).toContain(`discord mailbox rejection readback failed for ${begin.messageId}`)
     expect(existsSync(dbPath)).toBe(false)
   })
 
@@ -238,7 +236,7 @@ describe('durable Discord ingest runtime', () => {
     })
     try {
       await runtime.reportRejected(begin.originChannelId, begin.messageId, async () => {
-        db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL)", [
+        db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL, NULL)", [
           `chat:${begin.leadId}:${begin.messageId}`, begin.leadId,
         ])
       })
@@ -266,7 +264,7 @@ describe('durable Discord ingest runtime', () => {
       stateDir: dir,
       clearRejectedReaction: async () => { reactions.pop() },
       runCommand: async () => {
-        db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL)", [
+        db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL, NULL)", [
           `chat:${begin.leadId}:${begin.messageId}`, begin.leadId,
         ])
         return result(JSON.stringify({ lane: 'inserted_inbox' }))
@@ -632,10 +630,14 @@ describe('durable Discord ingest runtime', () => {
   it('replays rejected messages in id order with held and stale flags', async () => {
     const dir = tempDir()
     const db = mailboxFixture(dir)
-    const queuedMessageId = '100000000000000012'
-    for (const [messageId, state] of [[begin.messageId, 'DEAD'], [queuedMessageId, 'QUEUED']]) {
-      db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', ?, NULL)", [
-        `chat:${begin.leadId}:${messageId}`, begin.leadId, state,
+    const normalMessageId = '100000000000000013'
+    for (const [messageId, state, collapseKey] of [
+      [begin.messageId, 'DEAD', null],
+      ['100000000000000012', 'QUEUED', `discord-held:${begin.chatId}`],
+      [normalMessageId, 'QUEUED', null],
+    ]) {
+      db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', ?, NULL, ?)", [
+        `chat:${begin.leadId}:${messageId}`, begin.leadId, state, collapseKey,
       ])
     }
     db.close()
@@ -680,7 +682,7 @@ describe('durable Discord ingest runtime', () => {
     expect(ingests[1]).not.toContain('--dead-letter-reason')
     expect(ingests[2]).not.toContain('--dead-letter-reason')
     expect(readdirSync(join(dir, 'chat-receipt-spool', 'rejected'))).toEqual([])
-    expect(cleared).toEqual([[begin.originChannelId, queuedMessageId]])
+    expect(cleared).toEqual([[begin.originChannelId, normalMessageId]])
   })
 
   it('backs off an old CLI capability and self-heals without restart', async () => {

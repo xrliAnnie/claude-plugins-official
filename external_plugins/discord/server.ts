@@ -127,7 +127,7 @@ const FOUNDER_ID = resolveFounderIdForMode(RECORDER_MODE, {
 })
 if (RECORDER_MODE.kind === 'broken') {
   process.stderr.write(
-    `DISCORD MAILBOX WIRING BROKEN: missing ${RECORDER_MODE.missing.join(', ')}; inbound delivery is FAIL-CLOSED — messages are held under ${STATE_DIR}/chat-receipt-spool/rejected until this Lead restarts with FLYWHEEL_COMM_CLI, FLYWHEEL_COMM_DB and FLYWHEEL_LEAD_ID all set. Messages without inbox acceptance get ${REJECTED_REACTION}\n`,
+    `DISCORD MAILBOX WIRING BROKEN: missing ${RECORDER_MODE.missing.join(', ')}; inbound delivery is FAIL-CLOSED — messages are held under ${STATE_DIR}/chat-receipt-spool/rejected until this Lead restarts with FLYWHEEL_COMM_CLI, FLYWHEEL_COMM_DB and FLYWHEEL_LEAD_ID all set. Messages without normal inbox acceptance get ${REJECTED_REACTION}\n`,
   )
 }
 if (RECORDER_MODE.kind === 'enabled' && !FOUNDER_ID) {
