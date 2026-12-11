@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import {
   existsSync,
   mkdirSync,
@@ -13,12 +14,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   ChatIngestRuntime,
+  resolveMailboxReadback,
   type CommandResult,
 } from './chat-receipt-runtime'
 import {
   buildRejectedIntent,
   encodeRejectedIntent,
   parseRejectedIntent,
+  REJECTED_REACTION,
   resolveRecorderMode,
   type BeginArgs,
   type RecorderMode,
@@ -67,6 +70,26 @@ const routing = {
   inRoundtableThread: false,
 }
 
+function mailboxFixture(dir: string): Database {
+  const db = new Database(join(dir, 'comm.db'))
+  db.exec(`CREATE TABLE mailbox (
+    delivery_id TEXT PRIMARY KEY, to_agent TEXT, recipient_kind TEXT, source_kind TEXT,
+    carrier TEXT, delivery_disposition TEXT, state TEXT, batch_id TEXT
+  ); CREATE TABLE mailbox_terminal_archive (
+    id TEXT PRIMARY KEY, delivery_id TEXT, mailbox_json TEXT
+  ); CREATE TABLE mailbox_terminal_envelope (
+    id TEXT PRIMARY KEY, delivery_id TEXT, to_agent TEXT, source_kind TEXT, envelope_json TEXT
+  );`)
+  return db
+}
+
+function useRejectionBranch() {
+  const source = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
+  const start = source.indexOf("if (delivery === 'rejected') {")
+  const branch = source.slice(start, source.indexOf('// Typing keepalive', start))
+  return new Function('delivery', 'outcome', 'msg', 'chatIngestRuntime', 'REJECTED_REACTION', branch)
+}
+
 function rejectedIntent(
   messageId: string,
   receivedAt = '2026-08-11T05:00:01.000Z',
@@ -88,7 +111,7 @@ function writeRejected(dir: string, intent: ReturnType<typeof rejectedIntent>): 
   return path
 }
 
-function enabledMode(): RecorderMode {
+function enabledMode(): Extract<RecorderMode, { kind: 'enabled' }> {
   return {
     kind: 'enabled',
     commCli: '/opt/flywheel-comm.js',
@@ -102,6 +125,112 @@ function result(stdout = '', exitCode = 0, stderr = ''): CommandResult {
 }
 
 describe('durable Discord ingest runtime', () => {
+  it.each([
+    ['ordinary ACK', 'ACKED', 'regular', false],
+    ['priority mail ACK', 'ACKED', 'prserve:lead:fixture', false],
+    ['queued in the healthy mailbox', 'QUEUED', null, false],
+    ['leased in the healthy mailbox', 'LEASED', 'regular', false],
+    ['dead letter', 'DEAD', 'regular', true],
+    ['absent', null, null, true],
+  ])('FLY-7479 marks rejected intake according to the exact mailbox receipt: %s', async (_case, state, batch, shouldReact) => {
+    const dir = tempDir()
+    const db = mailboxFixture(dir)
+    if (state) db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', ?, ?)", [
+      `chat:${begin.leadId}:${begin.messageId}`, begin.leadId, state, batch,
+    ])
+    db.close()
+    const mode = resolveRecorderMode({ FLYWHEEL_LEAD_ID: begin.leadId })
+    const runtime = new ChatIngestRuntime({
+      mode,
+      stateDir: dir,
+      mailboxReadback: { dbPath: join(dir, 'comm.db'), leadId: begin.leadId },
+      log: () => {},
+    })
+    const held = await runtime.holdInbound(rejectedIntent(begin.messageId))
+    expect(held).toEqual({ delivery: 'rejected', durable: true })
+    const reactions: string[] = []
+    const msg = { id: begin.messageId, channelId: begin.originChannelId, react: async (emoji: string) => { reactions.push(emoji) } }
+    expect(useRejectionBranch()(held.delivery, 'done', msg, runtime, REJECTED_REACTION)).toBe('done')
+    expect(reactions).toEqual(shouldReact ? [REJECTED_REACTION] : [])
+  })
+
+  it('FLY-7479 leaves the reaction on when only a different Lead accepted the message', async () => {
+    const dir = tempDir()
+    const db = mailboxFixture(dir)
+    db.run("INSERT INTO mailbox VALUES (?, 'other-lead', 'lead', 'discord_chat', 'inbox', 'model', 'ACKED', NULL)", [
+      `chat:other-lead:${begin.messageId}`,
+    ])
+    db.close()
+    const runtime = new ChatIngestRuntime({
+      mode: resolveRecorderMode({ FLYWHEEL_LEAD_ID: begin.leadId }),
+      stateDir: dir,
+      mailboxReadback: { dbPath: join(dir, 'comm.db'), leadId: begin.leadId },
+    })
+    let reacted = false
+    await runtime.reportRejected(begin.originChannelId, begin.messageId, async () => { reacted = true })
+    expect(reacted).toBe(true)
+  })
+
+  it('FLY-7479 keeps intake closed when the wiring is missing but uses the project mailbox read-only', async () => {
+    const dir = tempDir()
+    const env = { FLYWHEEL_LEAD_ID: begin.leadId, FLYWHEEL_PROJECT_NAME: 'flywheel' }
+    const dbDir = join(dir, '.flywheel', 'comm', 'flywheel')
+    mkdirSync(dbDir, { recursive: true })
+    const db = mailboxFixture(dbDir)
+    const deliveryId = `chat:${begin.leadId}:${begin.messageId}`
+    const metadata = { recipient_kind: 'lead', carrier: 'inbox', delivery_disposition: 'model', state: 'ACKED' }
+    db.run("INSERT INTO mailbox_terminal_envelope VALUES (?, ?, ?, 'discord_chat', ?)", [
+      deliveryId, deliveryId, begin.leadId, JSON.stringify({ metadata }),
+    ])
+    const archivedMessageId = '100000000000000013'
+    const archivedDeliveryId = `chat:${begin.leadId}:${archivedMessageId}`
+    db.run('INSERT INTO mailbox_terminal_archive VALUES (?, ?, ?)', [
+      archivedDeliveryId, archivedDeliveryId,
+      JSON.stringify({ ...metadata, to_agent: begin.leadId, source_kind: 'discord_chat' }),
+    ])
+    db.close()
+    expect(resolveMailboxReadback({ ...env, FLYWHEEL_PROJECT_NAME: '../other' }, dir)).toBeUndefined()
+    expect(resolveMailboxReadback({ FLYWHEEL_PROJECT_NAME: 'flywheel' }, dir)).toBeUndefined()
+    const runtime = new ChatIngestRuntime({
+      mode: resolveRecorderMode(env),
+      stateDir: dir,
+      mailboxReadback: resolveMailboxReadback(env, dir),
+      log: () => {},
+    })
+    const nonFounder = buildRejectedIntent({ ...inbound, authorId: '100000000000000099' }, routing,
+      ['FLYWHEEL_COMM_CLI', 'FLYWHEEL_COMM_DB'], new Date(begin.ts))
+    expect(await runtime.holdInbound(nonFounder)).toEqual({ delivery: 'rejected', durable: true })
+    const reactions: string[] = []
+    const react = async () => { reactions.push(REJECTED_REACTION) }
+    await runtime.reportRejected(begin.originChannelId, begin.messageId, react)
+    await runtime.reportRejected(begin.originChannelId, archivedMessageId, react)
+    expect(reactions).toEqual([])
+    await runtime.reportRejected(begin.originChannelId, '100000000000000012', react)
+    expect(reactions).toEqual([REJECTED_REACTION])
+  })
+
+  it('FLY-7479 clears the reaction when concurrent intake accepts while Discord adds it', async () => {
+    const dir = tempDir()
+    const db = mailboxFixture(dir)
+    const cleared: string[][] = []
+    const runtime = new ChatIngestRuntime({
+      mode: resolveRecorderMode({ FLYWHEEL_LEAD_ID: begin.leadId }),
+      stateDir: dir,
+      mailboxReadback: { dbPath: join(dir, 'comm.db'), leadId: begin.leadId },
+      clearRejectedReaction: async (...ids) => { cleared.push(ids) },
+    })
+    try {
+      await runtime.reportRejected(begin.originChannelId, begin.messageId, async () => {
+        db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL)", [
+          `chat:${begin.leadId}:${begin.messageId}`, begin.leadId,
+        ])
+      })
+      expect(cleared).toEqual([[begin.originChannelId, begin.messageId]])
+    } finally {
+      db.close()
+    }
+  })
+
   it('has no receipt or Discord advisory injection surface', () => {
     const runtimeSource = readFileSync(join(import.meta.dir, 'chat-receipt-runtime.ts'), 'utf8')
     const serverSource = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
@@ -448,6 +577,14 @@ describe('durable Discord ingest runtime', () => {
 
   it('replays rejected messages in id order with held and stale flags', async () => {
     const dir = tempDir()
+    const db = mailboxFixture(dir)
+    const queuedMessageId = '100000000000000012'
+    for (const [messageId, state] of [[begin.messageId, 'DEAD'], [queuedMessageId, 'QUEUED']]) {
+      db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', ?, NULL)", [
+        `chat:${begin.leadId}:${messageId}`, begin.leadId, state,
+      ])
+    }
+    db.close()
     for (const intent of [
       rejectedIntent('100000000000000013'),
       rejectedIntent(
@@ -458,9 +595,11 @@ describe('durable Discord ingest runtime', () => {
       rejectedIntent('100000000000000012'),
     ]) writeRejected(dir, intent)
     const commands: string[][] = []
+    const cleared: string[][] = []
     const runtime = new ChatIngestRuntime({
-      mode: enabledMode(),
+      mode: { ...enabledMode(), dbPath: join(dir, 'comm.db') },
       stateDir: dir,
+      clearRejectedReaction: async (...ids) => { cleared.push(ids) },
       now: () => new Date('2026-08-12T05:00:00.000Z'),
       runCommand: async argv => {
         commands.push(argv)
@@ -487,6 +626,7 @@ describe('durable Discord ingest runtime', () => {
     expect(ingests[1]).not.toContain('--dead-letter-reason')
     expect(ingests[2]).not.toContain('--dead-letter-reason')
     expect(readdirSync(join(dir, 'chat-receipt-spool', 'rejected'))).toEqual([])
+    expect(cleared).toEqual([[begin.originChannelId, queuedMessageId]])
   })
 
   it('backs off an old CLI capability and self-heals without restart', async () => {

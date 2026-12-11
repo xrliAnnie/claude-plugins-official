@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
 import {
   chmodSync,
@@ -54,9 +55,32 @@ interface PassResult {
   workRemains: boolean
 }
 
+interface MailboxReadback {
+  dbPath: string
+  leadId: string
+}
+
+export function resolveMailboxReadback(
+  env: Record<string, string | undefined>,
+  homeDir: string,
+): MailboxReadback | undefined {
+  const leadId = env.FLYWHEEL_LEAD_ID?.trim()
+  if (!leadId) return
+  const dbPath = env.FLYWHEEL_COMM_DB?.trim()
+  if (dbPath) return { dbPath, leadId }
+
+  // A second adapter may lack ingest wiring while the managed adapter still owns the inbox.
+  const project = env.FLYWHEEL_PROJECT_NAME?.trim() || env.PROJECT_NAME?.trim()
+  if (!project || project === '.' || /[/\\]|\.\./.test(project)) return
+  const root = env.FLYWHEEL_COMM_ROOT?.trim() || join(homeDir, '.flywheel', 'comm')
+  return { dbPath: join(root, project, 'comm.db'), leadId }
+}
+
 export interface ChatIngestRuntimeOptions {
   mode: RecorderMode
   stateDir: string
+  mailboxReadback?: MailboxReadback
+  clearRejectedReaction?: (channelId: string, messageId: string) => Promise<unknown>
   runCommand?: RunCommand
   now?: () => Date
   log?: (line: string) => void
@@ -80,6 +104,8 @@ const REJECTED_STALE_AFTER_MS = 24 * 60 * 60_000
 
 export class ChatIngestRuntime {
   private readonly mode: RecorderMode
+  private readonly mailboxReadback?: MailboxReadback
+  private readonly clearRejectedReaction?: ChatIngestRuntimeOptions['clearRejectedReaction']
   private readonly runCommand: RunCommand
   private readonly now: () => Date
   private readonly log: (line: string) => void
@@ -106,6 +132,8 @@ export class ChatIngestRuntime {
 
   constructor(opts: ChatIngestRuntimeOptions) {
     this.mode = opts.mode
+    this.mailboxReadback = opts.mode.kind === 'enabled' ? opts.mode : opts.mailboxReadback
+    this.clearRejectedReaction = opts.clearRejectedReaction
     this.runCommand = opts.runCommand ?? runCommand
     this.now = opts.now ?? (() => new Date())
     this.log = opts.log ?? (line => process.stderr.write(`[discord-ingest] ${line}\n`))
@@ -172,6 +200,62 @@ export class ChatIngestRuntime {
       return { delivery: 'rejected', durable: false }
     }
     return { delivery: 'rejected', durable: true }
+  }
+
+  async reportRejected(channelId: string, messageId: string, react: () => Promise<unknown>): Promise<void> {
+    if (this.hasMailboxAcceptance(messageId)) return
+    await react()
+    // The managed adapter may have accepted the message while Discord was adding the reaction.
+    await this.clearReactionIfAccepted(channelId, messageId)
+  }
+
+  private async clearReactionIfAccepted(channelId: string, messageId: string): Promise<void> {
+    if (!this.clearRejectedReaction || !this.hasMailboxAcceptance(messageId)) return
+    try {
+      await this.clearRejectedReaction(channelId, messageId)
+    } catch (error) {
+      this.log(`discord mailbox could not clear rejected reaction for ${messageId}: ${errorText(error)}`)
+    }
+  }
+
+  private hasMailboxAcceptance(messageId: string): boolean {
+    if (!this.mailboxReadback) return false
+    const { dbPath, leadId } = this.mailboxReadback
+    const deliveryId = `chat:${leadId}:${messageId}`
+    let db: Database | undefined
+    try {
+      db = new Database(dbPath, { readonly: true })
+      const live = db.query<{ accepted: number }, [string, string]>(`
+        SELECT (carrier = 'inbox' AND delivery_disposition = 'model'
+          AND state IN ('QUEUED', 'LEASED', 'ACKED')) AS accepted
+        FROM mailbox WHERE delivery_id = ? AND to_agent = ?
+          AND recipient_kind = 'lead' AND source_kind = 'discord_chat'
+      `).get(deliveryId, leadId)
+      if (live) return live.accepted === 1
+
+      const archived = db.query(`
+        SELECT 1 FROM mailbox_terminal_archive WHERE id = ? AND delivery_id = id
+          AND json_extract(mailbox_json, '$.to_agent') = ?
+          AND json_extract(mailbox_json, '$.source_kind') = 'discord_chat'
+          AND json_extract(mailbox_json, '$.recipient_kind') = 'lead'
+          AND json_extract(mailbox_json, '$.carrier') = 'inbox'
+          AND json_extract(mailbox_json, '$.delivery_disposition') = 'model'
+          AND json_extract(mailbox_json, '$.state') = 'ACKED'
+      `).get(deliveryId, leadId)
+      if (archived) return true
+      return db.query(`
+        SELECT 1 FROM mailbox_terminal_envelope WHERE id = ? AND delivery_id = id AND to_agent = ?
+          AND source_kind = 'discord_chat'
+          AND json_extract(envelope_json, '$.metadata.recipient_kind') = 'lead'
+          AND json_extract(envelope_json, '$.metadata.carrier') = 'inbox'
+          AND json_extract(envelope_json, '$.metadata.delivery_disposition') = 'model'
+          AND json_extract(envelope_json, '$.metadata.state') = 'ACKED'
+      `).get(deliveryId, leadId) !== null
+    } catch {
+      return false
+    } finally {
+      db?.close()
+    }
   }
 
   /** true when the message is durably recorded: an intent file or a chat-ingest lane. */
@@ -338,6 +422,7 @@ export class ChatIngestRuntime {
           stale,
           held_since: intent.receivedAt,
         }))
+        void this.clearReactionIfAccepted(begin.originChannelId, begin.messageId)
         rmSync(path, { force: true })
         progress = true
         continue
