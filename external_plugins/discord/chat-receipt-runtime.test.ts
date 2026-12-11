@@ -171,6 +171,23 @@ describe('durable Discord ingest runtime', () => {
     expect(reacted).toBe(true)
   })
 
+  it('FLY-7479 keeps the rejection marker and reports a failed read without creating a mailbox', async () => {
+    const dir = tempDir()
+    const dbPath = join(dir, 'unavailable.db')
+    const logs: string[] = []
+    const runtime = new ChatIngestRuntime({
+      mode: resolveRecorderMode({ FLYWHEEL_LEAD_ID: begin.leadId }),
+      stateDir: dir,
+      mailboxReadback: { dbPath, leadId: begin.leadId },
+      log: line => logs.push(line),
+    })
+    let reacted = false
+    await runtime.reportRejected(begin.originChannelId, begin.messageId, async () => { reacted = true })
+    expect(reacted).toBe(true)
+    expect(logs.join('\n')).toContain(`discord mailbox rejection readback failed for ${begin.messageId}`)
+    expect(existsSync(dbPath)).toBe(false)
+  })
+
   it('FLY-7479 keeps intake closed when the wiring is missing but uses the project mailbox read-only', async () => {
     const dir = tempDir()
     const env = { FLYWHEEL_LEAD_ID: begin.leadId, FLYWHEEL_PROJECT_NAME: 'flywheel' }
@@ -226,6 +243,43 @@ describe('durable Discord ingest runtime', () => {
         ])
       })
       expect(cleared).toEqual([[begin.originChannelId, begin.messageId]])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('FLY-7479 clears a late rejection as soon as live intake gets a WAL receipt, even behind an older rejected intent', async () => {
+    const dir = tempDir()
+    const db = mailboxFixture(dir)
+    db.exec('PRAGMA journal_mode = WAL')
+    const dbPath = join(dir, 'comm.db')
+    const older = writeRejected(dir, rejectedIntent('100000000000000010'))
+    const broken = new ChatIngestRuntime({
+      mode: resolveRecorderMode({ FLYWHEEL_LEAD_ID: begin.leadId }),
+      stateDir: dir,
+      mailboxReadback: { dbPath, leadId: begin.leadId },
+      log: () => {},
+    })
+    const reactions: string[] = []
+    const enabled = new ChatIngestRuntime({
+      mode: { ...enabledMode(), dbPath },
+      stateDir: dir,
+      clearRejectedReaction: async () => { reactions.pop() },
+      runCommand: async () => {
+        db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL)", [
+          `chat:${begin.leadId}:${begin.messageId}`, begin.leadId,
+        ])
+        return result(JSON.stringify({ lane: 'inserted_inbox' }))
+      },
+      log: () => {},
+    })
+    try {
+      await broken.holdInbound(rejectedIntent(begin.messageId))
+      await broken.reportRejected(begin.originChannelId, begin.messageId, async () => { reactions.push(REJECTED_REACTION) })
+      expect(reactions).toEqual([REJECTED_REACTION])
+      expect(await enabled.acceptInbound(begin)).toEqual({ delivery: 'mailbox', durable: true })
+      expect(reactions).toEqual([])
+      expect(existsSync(older)).toBe(true)
     } finally {
       db.close()
     }

@@ -137,6 +137,9 @@ export class ChatIngestRuntime {
     this.runCommand = opts.runCommand ?? runCommand
     this.now = opts.now ?? (() => new Date())
     this.log = opts.log ?? (line => process.stderr.write(`[discord-ingest] ${line}\n`))
+    if (opts.mode.kind === 'broken' && !this.mailboxReadback) {
+      this.log('discord mailbox rejection readback unavailable: missing Lead or project database binding')
+    }
     this.spoolDir = opts.spoolDir ?? join(opts.stateDir, 'chat-receipt-spool')
     this.ingestDir = join(this.spoolDir, 'ingest')
     this.rejectedDir = join(this.spoolDir, 'rejected')
@@ -251,7 +254,8 @@ export class ChatIngestRuntime {
           AND json_extract(envelope_json, '$.metadata.delivery_disposition') = 'model'
           AND json_extract(envelope_json, '$.metadata.state') = 'ACKED'
       `).get(deliveryId, leadId) !== null
-    } catch {
+    } catch (error) {
+      this.log(`discord mailbox rejection readback failed for ${messageId}: ${errorText(error)}`)
       return false
     } finally {
       db?.close()
@@ -276,7 +280,7 @@ export class ChatIngestRuntime {
       this.log(`discord mailbox ingest intent write failed for ${args.messageId}: ${errorText(error)}`)
       const command = await this.invokeIngest(args)
       const lane = parseLaneVerdict(command.stdout)
-      if (lane) this.logIngestVerdict(args, lane)
+      if (lane) this.recordIngestVerdict(args, lane)
       if (!lane) {
         this.log(JSON.stringify({
           event: 'discord_mailbox_ingest_unrecoverable',
@@ -292,7 +296,7 @@ export class ChatIngestRuntime {
       const command = await this.invokeIngest(args)
       const lane = parseLaneVerdict(command.stdout)
       if (lane) {
-        this.logIngestVerdict(args, lane)
+        this.recordIngestVerdict(args, lane)
         rmSync(path, { force: true })
         return true
       }
@@ -522,7 +526,7 @@ export class ChatIngestRuntime {
       const command = await this.invokeIngest(intent.begin)
       const lane = parseLaneVerdict(command.stdout)
       if (lane) {
-        this.logIngestVerdict(intent.begin, lane)
+        this.recordIngestVerdict(intent.begin, lane)
         rmSync(path, { force: true })
         progress = true
         continue
@@ -585,13 +589,17 @@ export class ChatIngestRuntime {
     }
   }
 
-  private logIngestVerdict(begin: BeginArgs, lane: DiscordLane): void {
+  private recordIngestVerdict(begin: BeginArgs, lane: DiscordLane): void {
     this.log(JSON.stringify({
       event: 'discord_mailbox_ingest_verdict',
       message_id: begin.messageId,
       channel_id: begin.originChannelId,
       lane,
     }))
+    if (existsSync(this.rejectedIntentPath(begin.messageId))) {
+      // Live intake can accept this message before the rejected spool reaches it.
+      void this.clearReactionIfAccepted(begin.originChannelId, begin.messageId)
+    }
   }
 
   private ensureIngestDir(): void {
