@@ -235,17 +235,30 @@ export class ChatIngestRuntime {
       `).get(deliveryId, leadId)
       if (live) return live.accepted === 1
 
-      const archived = db.query(`
-        SELECT 1 FROM mailbox_terminal_archive WHERE id = ? AND delivery_id = id
-          AND json_extract(mailbox_json, '$.to_agent') = ?
-          AND json_extract(mailbox_json, '$.source_kind') = 'discord_chat'
-          AND json_extract(mailbox_json, '$.recipient_kind') = 'lead'
-          AND json_extract(mailbox_json, '$.carrier') = 'inbox'
-          AND json_extract(mailbox_json, '$.delivery_disposition') = 'model'
-          AND COALESCE(json_extract(mailbox_json, '$.collapse_key'), '') NOT LIKE 'discord-held:%'
-          AND json_extract(mailbox_json, '$.state') = 'ACKED'
+      // First-stage archiving deletes the live row before cold compaction.
+      const archived = db.query<{ accepted: number }, [string, string]>(`
+        WITH snapshot AS MATERIALIZED (
+          SELECT COALESCE(
+            (SELECT log.row_json FROM mailbox_identity AS identity
+             JOIN mailbox_log AS log ON log.message_id = identity.id AND log.event = 'archived'
+             WHERE identity.id = ?1 AND identity.delivery_id = ?1 AND identity.archived_at IS NOT NULL
+             ORDER BY log.at DESC, log.log_seq DESC LIMIT 1),
+            (SELECT mailbox_json FROM mailbox_terminal_archive WHERE id = ?1 AND delivery_id = ?1)
+          ) AS row_json
+        )
+        SELECT (json_extract(row_json, '$.id') = ?1
+          AND json_extract(row_json, '$.delivery_id') = ?1
+          AND json_extract(row_json, '$.to_agent') = ?2
+          AND json_extract(row_json, '$.source_kind') = 'discord_chat'
+          AND json_extract(row_json, '$.recipient_kind') = 'lead'
+          AND json_extract(row_json, '$.carrier') = 'inbox'
+          AND json_extract(row_json, '$.delivery_disposition') = 'model'
+          AND COALESCE(json_extract(row_json, '$.collapse_key'), '') NOT LIKE 'discord-held:%'
+          AND json_extract(row_json, '$.state') = 'ACKED'
+          AND json_extract(row_json, '$.acked_at') IS NOT NULL) AS accepted
+        FROM snapshot WHERE row_json IS NOT NULL
       `).get(deliveryId, leadId)
-      if (archived) return true
+      if (archived) return archived.accepted === 1
       return db.query(`
         SELECT 1 FROM mailbox_terminal_envelope WHERE id = ? AND delivery_id = id AND to_agent = ?
           AND source_kind = 'discord_chat'

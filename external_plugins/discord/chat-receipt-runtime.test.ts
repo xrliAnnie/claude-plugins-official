@@ -75,12 +75,28 @@ function mailboxFixture(dir: string): Database {
   db.exec(`CREATE TABLE mailbox (
     delivery_id TEXT PRIMARY KEY, to_agent TEXT, recipient_kind TEXT, source_kind TEXT,
     carrier TEXT, delivery_disposition TEXT, state TEXT, batch_id TEXT, collapse_key TEXT
+  ); CREATE TABLE mailbox_identity (
+    id TEXT PRIMARY KEY, delivery_id TEXT UNIQUE, archived_at TEXT
+  ); CREATE TABLE mailbox_log (
+    log_seq INTEGER PRIMARY KEY, message_id TEXT, event TEXT, at TEXT, row_json TEXT
   ); CREATE TABLE mailbox_terminal_archive (
     id TEXT PRIMARY KEY, delivery_id TEXT, mailbox_json TEXT
   ); CREATE TABLE mailbox_terminal_envelope (
     id TEXT PRIMARY KEY, delivery_id TEXT, to_agent TEXT, source_kind TEXT, envelope_json TEXT
   );`)
   return db
+}
+
+function writeFirstStageArchive(db: Database, overrides: Record<string, unknown> = {}, archivedAt: string | null = begin.ts) {
+  const deliveryId = `chat:${begin.leadId}:${begin.messageId}`
+  db.run('INSERT INTO mailbox_identity VALUES (?, ?, ?)', [deliveryId, deliveryId, archivedAt])
+  db.run("INSERT INTO mailbox_log (message_id, event, at, row_json) VALUES (?, 'archived', ?, ?)", [
+    deliveryId, begin.ts, JSON.stringify({
+      id: deliveryId, delivery_id: deliveryId, to_agent: begin.leadId,
+      recipient_kind: 'lead', source_kind: 'discord_chat', carrier: 'inbox', delivery_disposition: 'model',
+      state: 'ACKED', acked_at: begin.ts, collapse_key: null, ...overrides,
+    }),
+  ])
 }
 
 function useRejectionBranch() {
@@ -125,6 +141,32 @@ function result(stdout = '', exitCode = 0, stderr = ''): CommandResult {
 }
 
 describe('durable Discord ingest runtime', () => {
+  it.each([
+    { name: 'ordinary ACK', row: {}, archivedAt: begin.ts, shouldReact: false },
+    { name: 'priority ACK', row: { batch_id: 'prserve:lead:fixture' }, archivedAt: begin.ts, shouldReact: false },
+    { name: 'DEAD', row: { state: 'DEAD', acked_at: null }, archivedAt: begin.ts, shouldReact: true },
+    { name: 'held replay', row: { collapse_key: `discord-held:${begin.chatId}` }, archivedAt: begin.ts, shouldReact: true },
+    { name: 'queued snapshot', row: { state: 'QUEUED', acked_at: null }, archivedAt: begin.ts, shouldReact: true },
+    { name: 'torn identity', row: {}, archivedAt: null, shouldReact: true },
+    { name: 'other recipient', row: { to_agent: 'other-lead' }, archivedAt: begin.ts, shouldReact: true },
+  ])('FLY-7479 first-stage archive preserves the correct reaction: $name', async ({ row, archivedAt, shouldReact }) => {
+    const dir = tempDir()
+    const db = mailboxFixture(dir)
+    writeFirstStageArchive(db, row, archivedAt)
+    db.close()
+    const runtime = new ChatIngestRuntime({
+      mode: resolveRecorderMode({ FLYWHEEL_LEAD_ID: begin.leadId }),
+      stateDir: dir,
+      mailboxReadback: { dbPath: join(dir, 'comm.db'), leadId: begin.leadId },
+      log: () => {},
+    })
+    const held = await runtime.holdInbound(rejectedIntent(begin.messageId))
+    const reactions: string[] = []
+    const msg = { id: begin.messageId, channelId: begin.originChannelId, react: async (emoji: string) => { reactions.push(emoji) } }
+    expect(useRejectionBranch()(held.delivery, 'done', msg, runtime, REJECTED_REACTION)).toBe('done')
+    expect(reactions).toEqual(shouldReact ? [REJECTED_REACTION] : [])
+  })
+
   it.each([
     ['ordinary ACK', 'ACKED', 'regular', false],
     ['priority mail ACK', 'ACKED', 'prserve:lead:fixture', false],
@@ -193,7 +235,7 @@ describe('durable Discord ingest runtime', () => {
     mkdirSync(dbDir, { recursive: true })
     const db = mailboxFixture(dbDir)
     const deliveryId = `chat:${begin.leadId}:${begin.messageId}`
-    const metadata = { recipient_kind: 'lead', carrier: 'inbox', delivery_disposition: 'model', state: 'ACKED' }
+    const metadata = { recipient_kind: 'lead', carrier: 'inbox', delivery_disposition: 'model', state: 'ACKED', acked_at: begin.ts }
     db.run("INSERT INTO mailbox_terminal_envelope VALUES (?, ?, ?, 'discord_chat', ?)", [
       deliveryId, deliveryId, begin.leadId, JSON.stringify({ metadata }),
     ])
@@ -201,7 +243,7 @@ describe('durable Discord ingest runtime', () => {
     const archivedDeliveryId = `chat:${begin.leadId}:${archivedMessageId}`
     db.run('INSERT INTO mailbox_terminal_archive VALUES (?, ?, ?)', [
       archivedDeliveryId, archivedDeliveryId,
-      JSON.stringify({ ...metadata, to_agent: begin.leadId, source_kind: 'discord_chat' }),
+      JSON.stringify({ ...metadata, id: archivedDeliveryId, delivery_id: archivedDeliveryId, to_agent: begin.leadId, source_kind: 'discord_chat' }),
     ])
     db.close()
     expect(resolveMailboxReadback({ ...env, FLYWHEEL_PROJECT_NAME: '../other' }, dir)).toBeUndefined()
@@ -224,7 +266,7 @@ describe('durable Discord ingest runtime', () => {
     expect(reactions).toEqual([REJECTED_REACTION])
   })
 
-  it('FLY-7479 clears the reaction when concurrent intake accepts while Discord adds it', async () => {
+  it.each(['live', 'first-stage archive'])('FLY-7479 clears the reaction when %s acceptance appears during the Discord request', async storage => {
     const dir = tempDir()
     const db = mailboxFixture(dir)
     const cleared: string[][] = []
@@ -236,9 +278,12 @@ describe('durable Discord ingest runtime', () => {
     })
     try {
       await runtime.reportRejected(begin.originChannelId, begin.messageId, async () => {
-        db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL, NULL)", [
-          `chat:${begin.leadId}:${begin.messageId}`, begin.leadId,
-        ])
+        if (storage === 'first-stage archive') writeFirstStageArchive(db)
+        else {
+          db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL, NULL)", [
+            `chat:${begin.leadId}:${begin.messageId}`, begin.leadId,
+          ])
+        }
       })
       expect(cleared).toEqual([[begin.originChannelId, begin.messageId]])
     } finally {
