@@ -55,7 +55,7 @@ import {
   type RejectedIntentV1,
   type RejectedRoutingMeta,
 } from './chat-receipt-recorder'
-import { ChatIngestRuntime } from './chat-receipt-runtime'
+import { ChatIngestRuntime, resolveMailboxReadback } from './chat-receipt-runtime'
 import { resolveGroupMentionPatterns } from './mention-patterns'
 import {
   loadRoundtableConfig,
@@ -127,7 +127,7 @@ const FOUNDER_ID = resolveFounderIdForMode(RECORDER_MODE, {
 })
 if (RECORDER_MODE.kind === 'broken') {
   process.stderr.write(
-    `DISCORD MAILBOX WIRING BROKEN: missing ${RECORDER_MODE.missing.join(', ')}; inbound delivery is FAIL-CLOSED — messages get ${REJECTED_REACTION} and are held under ${STATE_DIR}/chat-receipt-spool/rejected until this Lead restarts with FLYWHEEL_COMM_CLI, FLYWHEEL_COMM_DB and FLYWHEEL_LEAD_ID all set\n`,
+    `DISCORD MAILBOX WIRING BROKEN: missing ${RECORDER_MODE.missing.join(', ')}; inbound delivery is FAIL-CLOSED — messages are held under ${STATE_DIR}/chat-receipt-spool/rejected until this Lead restarts with FLYWHEEL_COMM_CLI, FLYWHEEL_COMM_DB and FLYWHEEL_LEAD_ID all set. Messages without normal inbox acceptance get ${REJECTED_REACTION}\n`,
   )
 }
 if (RECORDER_MODE.kind === 'enabled' && !FOUNDER_ID) {
@@ -1161,6 +1161,10 @@ const chatIngestRuntime = new ChatIngestRuntime({
   mode: RECORDER_MODE,
   stateDir: STATE_DIR,
   founderId: FOUNDER_ID,
+  mailboxReadback: RECORDER_MODE.kind === 'broken' ? resolveMailboxReadback(process.env, homedir()) : undefined,
+  clearRejectedReaction: (channelId, messageId) => client.rest.delete(
+    Routes.channelMessageOwnReaction(channelId, messageId, encodeURIComponent(REJECTED_REACTION)),
+  ),
 })
 void chatIngestRuntime.diagnoseNode()
 
@@ -1971,7 +1975,7 @@ async function handleInbound(msg: Message, origin: 'live' | 'catchup'): Promise<
   if (outcome === 'done') roundtableAdmissions.forget(msg.id)
 
   if (delivery === 'rejected') {
-    void msg.react(REJECTED_REACTION).catch(err => {
+    void chatIngestRuntime.reportRejected(msg.channelId, msg.id, () => msg.react(REJECTED_REACTION)).catch(err => {
       process.stderr.write(`discord channel: rejected reaction failed: ${err}\n`)
     })
     return outcome
