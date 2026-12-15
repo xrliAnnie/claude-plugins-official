@@ -180,7 +180,7 @@ describe("decideTopicThreadHandling — self-skip & membership fail-closed", () 
 	test("own message → never handle (self-skip)", () => {
 		const store = createThreadBudgetStore();
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: true, authorIsBot: true, isExplicitMention: true, authorIsHuman: false, isMember: true },
+			{ threadId: "T", authorIsSelf: true, authorIsBot: true, isExplicitMention: true, isDirectMention: false, authorIsHuman: false, isMember: true },
 			store,
 			cfgOn,
 		);
@@ -190,7 +190,7 @@ describe("decideTopicThreadHandling — self-skip & membership fail-closed", () 
 		const store = createThreadBudgetStore();
 		// bot author, NOT explicitly mentioned, membership unknown → drop
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, authorIsHuman: false, isMember: undefined },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, isDirectMention: false, authorIsHuman: false, isMember: undefined },
 			store,
 			cfgOn,
 		);
@@ -199,7 +199,7 @@ describe("decideTopicThreadHandling — self-skip & membership fail-closed", () 
 	test("non-member bot message (no @) → drop (only members auto-continue)", () => {
 		const store = createThreadBudgetStore();
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, authorIsHuman: false, isMember: false },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, isDirectMention: false, authorIsHuman: false, isMember: false },
 			store,
 			cfgOn,
 		);
@@ -207,65 +207,56 @@ describe("decideTopicThreadHandling — self-skip & membership fail-closed", () 
 	});
 });
 
-describe("decideTopicThreadHandling — bounded bot-only budget (Codex R1#1 core)", () => {
-	test("UNSEEDED thread: a bot trigger drops (missing budget = exhausted, NOT a reset)", () => {
+describe("decideTopicThreadHandling — FLY-6988 bounded unaddressed bot continuation (Codex R1#1)", () => {
+	test("R4–R5: a direct mention works after restart without seeding the budget", () => {
 		const store = createThreadBudgetStore();
-		// No seed (e.g. after a process restart) → a bot trigger must NOT get fresh budget.
-		const input = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: true, authorIsHuman: false, isMember: true };
-		expect(decideTopicThreadHandling(input, store, cfgOn).handle).toBe(false);
+		const input = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: true, isDirectMention: true, authorIsHuman: false, isMember: true };
+		expect(decideTopicThreadHandling(input, store, cfgOn).handle).toBe(true);
+		expect(decideTopicThreadHandling({ ...input, isExplicitMention: false, isDirectMention: false }, store, cfgOn).handle).toBe(false);
+		expect(store.budgets.has("T")).toBe(false);
 	});
 
 	test("seeded thread: member bot message (no @) consumes budget; stops after N", () => {
 		const store = createThreadBudgetStore();
 		seedThreadBudget(store, "T", cfgOn.budgetN); // new top-level topic engage
-		const input = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, authorIsHuman: false, isMember: true };
+		const input = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, isDirectMention: false, authorIsHuman: false, isMember: true };
 		expect(decideTopicThreadHandling(input, store, cfgOn).handle).toBe(true);
 		expect(decideTopicThreadHandling(input, store, cfgOn).handle).toBe(true);
 		expect(decideTopicThreadHandling(input, store, cfgOn).handle).toBe(false); // budget exhausted
 	});
 
-	test("bot @-mention does NOT bypass/reset budget — still consumes, still stops", () => {
-		const store = createThreadBudgetStore();
-		seedThreadBudget(store, "T", cfgOn.budgetN);
-		// bot author WITH explicit mention of us — must still be budget-gated
-		const input = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: true, authorIsHuman: false, isMember: true };
-		expect(decideTopicThreadHandling(input, store, cfgOn).handle).toBe(true);
-		expect(decideTopicThreadHandling(input, store, cfgOn).handle).toBe(true);
-		expect(decideTopicThreadHandling(input, store, cfgOn).handle).toBe(false); // bot @ cannot revive
-	});
 
 	test("non-bot HUMAN message resets budget; bot can continue again", () => {
 		const store = createThreadBudgetStore();
 		seedThreadBudget(store, "T", cfgOn.budgetN);
-		const bot = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, authorIsHuman: false, isMember: true };
+		const bot = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, isDirectMention: false, authorIsHuman: false, isMember: true };
 		decideTopicThreadHandling(bot, store, cfgOn); // 2→1
 		decideTopicThreadHandling(bot, store, cfgOn); // 1→0
 		expect(decideTopicThreadHandling(bot, store, cfgOn).handle).toBe(false); // exhausted
 		// human (non-bot) speaks → reset (a real reset event, unlike a missing entry)
-		const human = { threadId: "T", authorIsSelf: false, authorIsBot: false, isExplicitMention: false, authorIsHuman: true, isMember: true };
+		const human = { threadId: "T", authorIsSelf: false, authorIsBot: false, isExplicitMention: false, isDirectMention: false, authorIsHuman: true, isMember: true };
 		decideTopicThreadHandling(human, store, cfgOn);
 		// bot can continue again for N more
 		expect(decideTopicThreadHandling(bot, store, cfgOn).handle).toBe(true);
 	});
 
-	test("2-bot adversarial: A and B always @ each other → total auto-continues bounded, then stops", () => {
-		// Topic seeded ONCE (started once); then THIS bot (A) receives B's messages,
-		// B always @-mentions A. Bounded by budgetN regardless of how many B sends.
+	test.each([true, false])("R6–R8: 50 sibling bot messages with direct mention=%s", (isDirectMention) => {
 		const store = createThreadBudgetStore();
 		seedThreadBudget(store, "T", cfgOn.budgetN);
-		const fromB = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: true, authorIsHuman: false, isMember: true };
-		let handled = 0;
-		for (let i = 0; i < 50; i++) {
-			if (decideTopicThreadHandling(fromB, store, cfgOn).handle) handled++;
-		}
-		expect(handled).toBe(cfgOn.budgetN);
+		const fromB = { threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: true, isDirectMention, authorIsHuman: false, isMember: true };
+		expect(decideTopicThreadHandling(fromB, store, cfgOn).handle).toBe(true);
+		expect(store.budgets.get("T")).toBe(1);
+		const admitted = Array.from({ length: 49 }, () => decideTopicThreadHandling(fromB, store, cfgOn).handle).filter(Boolean);
+		expect(admitted).toHaveLength(isDirectMention ? 49 : 1);
+		expect(decideTopicThreadHandling({ ...fromB, isExplicitMention: false, isDirectMention: false }, store, cfgOn).handle).toBe(false);
+		expect(store.budgets.get("T")).toBe(0);
 	});
 
 	test("per-thread isolation: budget is independent per thread", () => {
 		const store = createThreadBudgetStore();
 		seedThreadBudget(store, "T1", cfgOn.budgetN);
 		seedThreadBudget(store, "T2", cfgOn.budgetN);
-		const bot = (tid: string) => ({ threadId: tid, authorIsSelf: false, authorIsBot: true, isExplicitMention: false, authorIsHuman: false, isMember: true });
+		const bot = (tid: string) => ({ threadId: tid, authorIsSelf: false, authorIsBot: true, isExplicitMention: false, isDirectMention: false, authorIsHuman: false, isMember: true });
 		decideTopicThreadHandling(bot("T1"), store, cfgOn); // T1: 2→1
 		decideTopicThreadHandling(bot("T1"), store, cfgOn); // T1: 1→0
 		expect(decideTopicThreadHandling(bot("T1"), store, cfgOn).handle).toBe(false); // T1 exhausted
@@ -277,11 +268,11 @@ describe("decideTopicThreadHandling — bounded bot-only budget (Codex R1#1 core
 		const cfg = { ...cfgOn, autoContinue: false };
 		// no @ → drop (no relax)
 		expect(
-			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, authorIsHuman: false, isMember: true }, store, cfg).handle,
+			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: false, isDirectMention: false, authorIsHuman: false, isMember: true }, store, cfg).handle,
 		).toBe(false);
 		// explicit @ → handle (existing mention-gate behavior, NOT budget-gated when autoContinue off)
 		expect(
-			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: true, authorIsHuman: false, isMember: true }, store, cfg).handle,
+			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, isExplicitMention: true, isDirectMention: false, authorIsHuman: false, isMember: true }, store, cfg).handle,
 		).toBe(true);
 	});
 });
@@ -292,7 +283,7 @@ describe("decideTopicThreadHandling — FLY-576 non-bot (founder) relaxation, DE
 	test("human MEMBER, no @, autoContinue OFF → handle (THE FIX: founder surfaces without @)", () => {
 		const store = createThreadBudgetStore();
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: false, isMember: true },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: false, isDirectMention: false, isMember: true },
 			store,
 			cfgOff,
 		);
@@ -302,7 +293,7 @@ describe("decideTopicThreadHandling — FLY-576 non-bot (founder) relaxation, DE
 	test("human NON-member, no @, autoContinue OFF → drop (still needs @ when not a member)", () => {
 		const store = createThreadBudgetStore();
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: false, isMember: false },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: false, isDirectMention: false, isMember: false },
 			store,
 			cfgOff,
 		);
@@ -312,7 +303,7 @@ describe("decideTopicThreadHandling — FLY-576 non-bot (founder) relaxation, DE
 	test("human NON-member, explicit @, autoContinue OFF → handle (explicit @ always works)", () => {
 		const store = createThreadBudgetStore();
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: true, isMember: false },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: true, isDirectMention: false, isMember: false },
 			store,
 			cfgOff,
 		);
@@ -322,7 +313,7 @@ describe("decideTopicThreadHandling — FLY-576 non-bot (founder) relaxation, DE
 	test("human member message resets the bot budget even with autoContinue OFF", () => {
 		const store = createThreadBudgetStore();
 		decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: false, isMember: true },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: false, isDirectMention: false, isMember: true },
 			store,
 			cfgOff,
 		);
@@ -332,7 +323,7 @@ describe("decideTopicThreadHandling — FLY-576 non-bot (founder) relaxation, DE
 	test("human member, no @, autoContinue ON → still handle (unchanged)", () => {
 		const store = createThreadBudgetStore();
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: false, isMember: true },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: false, authorIsHuman: true, isExplicitMention: false, isDirectMention: false, isMember: true },
 			store,
 			cfgOn,
 		);
@@ -342,7 +333,7 @@ describe("decideTopicThreadHandling — FLY-576 non-bot (founder) relaxation, DE
 	test("bot path UNCHANGED by the non-bot relaxation: bot member no @ autoContinue OFF → drop (no melee)", () => {
 		const store = createThreadBudgetStore();
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isMember: true },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isDirectMention: false, isMember: true },
 			store,
 			cfgOff,
 		);
@@ -367,21 +358,23 @@ describe("shouldProbeTopicThreadMembership (FLY-576 R1#1 — pure probe-decision
 });
 
 describe("FLY-676 — member-follow default-on + non-member @ semantics", () => {
-	test("member bot, no @, autoContinue ON, budget seeded to default 12 → follows up to 12 then stops", () => {
+	test("R1–R3, R10: exhausted members require a Discord user mention", () => {
 		const store = createThreadBudgetStore();
 		seedThreadBudget(store, "T", DEFAULT_ROUNDTABLE_THREAD_BUDGET);
-		const bot = { threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isMember: true };
-		let handled = 0;
-		for (let i = 0; i < 100; i++) {
-			if (decideTopicThreadHandling(bot, store, cfgOn12).handle) handled++;
-		}
-		expect(handled).toBe(DEFAULT_ROUNDTABLE_THREAD_BUDGET); // 12 no-@ continuations, then mention-required
+		const input = { threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isDirectMention: false, isMember: true };
+		for (let i = 0; i < 12; i++) expect(decideTopicThreadHandling(input, store, cfgOn12).handle).toBe(true);
+		expect(decideTopicThreadHandling(input, store, cfgOn12).handle).toBe(false);
+		expect(decideTopicThreadHandling({ ...input, isExplicitMention: true, isDirectMention: true }, store, cfgOn12).handle).toBe(true);
+		// Existing mention signals like name patterns and non-notifying replies
+		// can set isExplicitMention without a Discord user mention.
+		expect(decideTopicThreadHandling({ ...input, isExplicitMention: true }, store, cfgOn12).handle).toBe(false);
+		expect(store.budgets.get("T")).toBe(0);
 	});
 
 	test("non-member bot + explicit @ → handle (one reply; top-level @ semantics, NOT dropped)", () => {
 		const store = createThreadBudgetStore();
 		const d = decideTopicThreadHandling(
-			{ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: true, isMember: false },
+			{ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: true, isDirectMention: false, isMember: false },
 			store,
 			cfgOn12,
 		);
@@ -392,27 +385,20 @@ describe("FLY-676 — member-follow default-on + non-member @ semantics", () => 
 	test("non-member bot, no @ → drop (never drawn into a thread without an @)", () => {
 		const store = createThreadBudgetStore();
 		expect(
-			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isMember: false }, store, cfgOn12).handle,
+			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isDirectMention: false, isMember: false }, store, cfgOn12).handle,
 		).toBe(false);
 	});
 
 	test("unknown membership + explicit @ → handle (top-level @ semantics); + no @ → drop (no relax without proof)", () => {
 		const store = createThreadBudgetStore();
 		expect(
-			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: true, isMember: undefined }, store, cfgOn12).handle,
+			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: true, isDirectMention: false, isMember: undefined }, store, cfgOn12).handle,
 		).toBe(true);
 		expect(
-			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isMember: undefined }, store, cfgOn12).handle,
+			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isDirectMention: false, isMember: undefined }, store, cfgOn12).handle,
 		).toBe(false);
 	});
 
-	test("member bot, UNSEEDED budget (initiator pre-seed), explicit @ → drop (missing = exhausted, @ does not revive)", () => {
-		const store = createThreadBudgetStore();
-		// proves the safe side: a member with no seeded budget drops even an explicit @ (restart/replay safety).
-		expect(
-			decideTopicThreadHandling({ threadId: "T", authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: true, isMember: true }, store, cfgOn12).handle,
-		).toBe(false);
-	});
 });
 
 describe("shouldSeedInitiatorBudget (FLY-676 — initiator-seed pure seam)", () => {

@@ -112,7 +112,7 @@ describe("FLY-3698 host-first server routing", () => {
   test.each(["ready", "shardReconnecting"])("real self-filter wiring keeps system/self/disallowed messages out during %s", async lifecycle => {
     const callbackStart = source.indexOf("function catchupLiveRef(");
     expect(callbackStart).toBeGreaterThanOrEqual(0);
-    const stop = source.indexOf("\n// Returns 'done' once", callbackStart);
+    const stop = source.indexOf("\nasync function handleInbound(", callbackStart);
     expect(stop).toBeGreaterThan(callbackStart);
     const code = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(callbackStart, stop));
     const self = "100000000000000001";
@@ -165,7 +165,7 @@ describe("FLY-3698 host-first server routing", () => {
     expect(tracked).toContain("done:self-normal");
     expect(tracked).toContain("begin:allowed:true");
     expect(tracked).toContain("finish:allowed:done");
-    expect(tracked.filter(t => t.startsWith("finish:system"))).toEqual(["finish:system:done"]);
+    expect(tracked.filter(t => t.startsWith("finish:system"))).toEqual(["finish:system:dropped"]);
   });
 });
 
@@ -206,7 +206,7 @@ describe("FLY-5394 inbound catch-up server wiring", () => {
   test("T18 handleInbound reports durability for both mailbox and held (broken) delivery", () => {
     const body = between("async function handleInbound(msg: Message, origin: 'live' | 'catchup')", "\nclient.once('ready'");
     expect(body).toContain("const outcome: IntakeOutcome = accepted.durable ? 'done' : 'failed'");
-    expect(body).toContain("if (result.action === 'drop') {\n    roundtableAdmissions.forget(msg.id)\n    return 'done'\n  }");
+    expect(body).toContain("if (result.action === 'drop') {\n    roundtableAdmissions.forget(msg.id)\n    return 'dropped'\n  }");
     expect(between("if (delivery === 'rejected') {", "// Typing keepalive")).toContain("return outcome");
     expect(body.trimEnd().endsWith("return outcome\n}")).toBe(true);
   });
@@ -276,9 +276,10 @@ describe("FLY-5394 F4 real gate() on retry", () => {
       async () => { probe.calls++; return true; },
       decideTopicThreadHandling, budget, memo, () => Buffer.from("abc"),
       isDecisionRoomThread, decideDecisionRoomThreadHandling);
-  const msg = (channelId: string, parentId: string | null, content: string) => ({
+  const msg = (channelId: string, parentId: string | null, content: string, users: string[] = []) => ({
     id: "900000000000000001", channelId, content, author: { id: peer, bot: true },
     channel: { type: 0, isThread: () => parentId !== null, parentId },
+    mentions: { users: new Set(users) },
   });
 
   test("a non-durable roundtable admission is reused once, but a revoked sender is dropped", async () => {
@@ -298,6 +299,13 @@ describe("FLY-5394 F4 real gate() on retry", () => {
     expect((await gate(m)).action).toBe("drop");
     access.current = { ...access.current, dmPolicy: "disabled", groups: { rt: { requireMention: true, allowFrom: [] } } };
     expect((await gate(m)).action).toBe("drop");
+  });
+
+  test("FLY-6988 R10: real gate requires this bot in Discord's user mention list after restart", async () => {
+    const access = { current: { dmPolicy: "allowlist", allowFrom: [], groups: { rt: { requireMention: true, allowFrom: [] } }, pending: {} } };
+    const gate = build(access, createThreadBudgetStore(), new AdmissionMemo());
+    expect((await gate(msg("thread", "rt", "<@lead>", [peer]))).action).toBe("drop");
+    expect((await gate(msg("thread", "rt", "<@lead>", [self]))).action).toBe("deliver");
   });
 
   test("an edited message outside the roundtable is gated on its current content", async () => {
@@ -333,6 +341,7 @@ describe("FLY-6555 real gate() — decision-room thread owner rule", () => {
   const threadMsg = (opts: { parentId: string | null; ownerId?: string | null; author?: { id: string; bot: boolean }; content?: string }) => ({
     id: "900000000000000002", channelId: "thread-1", content: opts.content ?? "hello", author: opts.author ?? { id: founder, bot: false },
     channel: { type: 11, isThread: () => opts.parentId !== null, parentId: opts.parentId, ownerId: opts.ownerId ?? null },
+    mentions: { users: new Set<string>() },
   });
 
   test("founder (human) in a decision thread this bot owns → delivered without @, no membership probe", async () => {

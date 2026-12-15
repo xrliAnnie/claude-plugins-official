@@ -217,7 +217,7 @@ export const nodeCatchupFiles: CatchupFiles = {
 
 // ── once-per-message intake ───────────────────────────────────────────────
 
-export type IntakeOutcome = 'done' | 'failed'
+export type IntakeOutcome = 'done' | 'dropped' | 'failed'
 export type CatchupIntakeOutcome = IntakeOutcome | 'identity_closed'
 
 /**
@@ -226,21 +226,22 @@ export type CatchupIntakeOutcome = IntakeOutcome | 'identity_closed'
  */
 export class HandledOnce {
   private readonly inflight = new Map<string, Promise<IntakeOutcome>>()
-  private readonly succeeded = new Set<string>()
+  private readonly finished = new Map<string, 'done' | 'dropped'>()
 
   constructor(private readonly cap: number = CATCHUP_LIMITS.successCache) {}
 
   run(id: string, fn: () => Promise<IntakeOutcome>): Promise<IntakeOutcome> {
-    if (this.succeeded.has(id)) return Promise.resolve('done')
+    const finished = this.finished.get(id)
+    if (finished !== undefined) return Promise.resolve(finished)
     const live = this.inflight.get(id)
     if (live) return live
     const running = (async () => fn())().then(outcome => {
       this.inflight.delete(id)
-      if (outcome === 'done') {
-        this.succeeded.add(id)
-        if (this.succeeded.size > this.cap) {
-          const oldest = this.succeeded.values().next().value
-          if (oldest !== undefined) this.succeeded.delete(oldest)
+      if (outcome !== 'failed') {
+        this.finished.set(id, outcome)
+        if (this.finished.size > this.cap) {
+          const oldest = this.finished.keys().next().value
+          if (oldest !== undefined) this.finished.delete(oldest)
         }
       }
       return outcome
@@ -317,8 +318,8 @@ export function createIntakePipeline<M extends IntakeMessage>(deps: {
       deps.tracker?.begin(msg.channelId, msg.id, origin === 'live')
       let outcome: IntakeOutcome
       try {
-        if (msg.system) outcome = 'done'
-        else if (msg.author.bot && !deps.allowBots()?.includes(msg.author.id)) outcome = 'done'
+        if (msg.system) outcome = 'dropped'
+        else if (msg.author.bot && !deps.allowBots()?.includes(msg.author.id)) outcome = 'dropped'
         else outcome = await deps.handle(msg, origin)
       } catch (error) {
         deps.log(`discord: handleInbound failed: ${error}`)
@@ -331,7 +332,7 @@ export function createIntakePipeline<M extends IntakeMessage>(deps: {
     if (!deps.identityValid()) return 'identity_closed'
     if (!deps.allowsIntake(msg.author.id)) {
       deps.tracker?.noteDone(msg.channelId, msg.id)
-      return 'done'
+      return 'dropped'
     }
     return intake(msg, 'catchup')
   }
@@ -425,6 +426,7 @@ export interface CatchupRunStats {
   channels: number
   fetched: number
   delivered: number
+  dropped: number
   failed: number
 }
 
@@ -558,7 +560,7 @@ export class InboundCatchup<M extends { id: string; channelId: string }> impleme
 
   finish(channelId: string, messageId: string, outcome: IntakeOutcome): void {
     this.liveInflight.delete(messageId)
-    this.track(channelId).entries.set(messageId, outcome)
+    this.track(channelId).entries.set(messageId, outcome === 'dropped' ? 'done' : outcome)
     if (outcome === 'failed') {
       this.openWindow('failure', snowflakeMs(messageId) - 1)
       if (this.opts.mode === 'enabled') this.scheduleBackoff()
@@ -899,7 +901,7 @@ export class InboundCatchup<M extends { id: string; channelId: string }> impleme
     const floorId = floorSnowflake(floorMs)
     const signal = abort.signal
     const startedAt = this.now()
-    const stats: CatchupRunStats = { channels: 0, fetched: 0, delivered: 0, failed: 0 }
+    const stats: CatchupRunStats = { channels: 0, fetched: 0, delivered: 0, dropped: 0, failed: 0 }
     const label = `windows=${owned.map(w => w.seq).join(',')}`
     this.opts.log(`inbound-catchup start ${label} floor=${iso(floorMs)} causes=${[...new Set(owned.map(w => w.cause))].join(',')}`)
 
@@ -1040,7 +1042,7 @@ export class InboundCatchup<M extends { id: string; channelId: string }> impleme
     if (this.runSawDisconnect) reasons.add('disconnected_during_run')
     if (stats.failed > 0) reasons.add('intake_failed')
     const success = reasons.size === 0 && !identityClosed
-    const tail = `${label} channels=${stats.channels} fetched=${stats.fetched} delivered=${stats.delivered} failed=${stats.failed} ms=${this.now() - startedAt}`
+    const tail = `${label} channels=${stats.channels} fetched=${stats.fetched} delivered=${stats.delivered} dropped_by_rule=${stats.dropped} failed=${stats.failed} ms=${this.now() - startedAt}`
     if (success) {
       this.state.windows = this.state.windows.filter(w => !ownedSeqs.has(w.seq))
       for (const seq of ownedSeqs) this.opts.log(`inbound-catchup window_close seq=${seq} by=run`)
@@ -1103,7 +1105,8 @@ export class InboundCatchup<M extends { id: string; channelId: string }> impleme
           channelOk = false
           progressing = false
         } else {
-          stats.delivered += 1
+          if (outcome === 'dropped') stats.dropped += 1
+          else stats.delivered += 1
           if (progressing) this.advanceProgress(channelId, msg.id)
         }
         if (isHeardThread) this.noteHeard(channelId)

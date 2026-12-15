@@ -42,6 +42,14 @@ heartbeat) only the last 15 minutes are read.
 
 ## Logs
 
+Catch-up summaries count `delivered` when intake accepts a message into the
+mailbox, durably writes a pending mailbox intent, or handles it locally (for
+example, pairing or permission replies). The count measures acceptance by
+intake; a pending intent can still be awaiting its mailbox row.
+`dropped_by_rule` counts system messages, bots outside the allowlist, self
+messages, and messages filtered by the normal inbound gate.
+
+
 Lines are appended to `gateway-health.log` with the prefix `inbound-catchup`:
 `window_open`, `window_close`, `start`, `done`, `incomplete reason=…`,
 `heard_bootstrap`, `heard_capped`, `state_invalid`, `state_write_failed`,

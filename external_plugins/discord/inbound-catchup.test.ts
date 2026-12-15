@@ -246,7 +246,8 @@ class World {
     return 'done'
   }
 
-  start(mode: 'enabled' | 'broken' = 'enabled', leadId: string | undefined = LEAD) {
+  start(mode: 'enabled' | 'broken' = 'enabled', leadId: string | undefined = LEAD,
+    handle: (msg: Msg) => Promise<IntakeOutcome> = msg => this.handle(msg)) {
     let catchup!: InboundCatchup<Msg>
     const pipeline = createIntakePipeline<Msg>({
       tracker: {
@@ -257,7 +258,7 @@ class World {
       allowBots: () => this.allowBots,
       identityValid: () => this.identity,
       allowsIntake: authorId => this.identity && authorId !== SELF && authorId !== '',
-      handle: msg => this.handle(msg),
+      handle,
       log: line => this.logs.push(line),
     })
     catchup = new InboundCatchup<Msg>({
@@ -338,6 +339,57 @@ describe('FLY-5394 catch-up after a gateway gap', () => {
     expect(world.state().cursors[MAIN]).toBe(gapMain.id)
     expect(world.state().cursors[thread]).toBe(gapThread.id)
     expect(world.logs.some(l => l.startsWith('inbound-catchup done'))).toBe(true)
+  })
+
+  test('FLY-6988 R12: restart catches a member bot mention once and counts rule drops separately', async () => {
+    const world = new World(T0 + 60_000)
+    const thread = world.addThread(T0 - HOUR)
+    world.writeState({ liveThroughMs: T0, heard: { [thread]: T0 } })
+    const author = { id: OTHER_LEAD_BOT, bot: true }
+    const addressed = world.post(thread, T0 + 10_000, { author, mentionsSelf: true })
+    const unaddressed = world.post(thread, T0 + 20_000, { author })
+    const budget = createThreadBudgetStore()
+    const cfg = { channelId: MAIN, replyInThread: true, autoContinue: true, budgetN: 12 }
+    const { ready, pipeline } = world.start('enabled', LEAD, async msg => {
+      const decision = decideTopicThreadHandling({
+        threadId: msg.channelId,
+        authorIsSelf: false,
+        authorIsBot: msg.author.bot,
+        authorIsHuman: !msg.author.bot,
+        isExplicitMention: msg.mentionsSelf,
+        isDirectMention: msg.mentionsSelf,
+        isMember: true,
+      }, budget, cfg)
+      return decision.handle ? world.handle(msg) : 'dropped'
+    })
+    await ready()
+    expect(world.rows(addressed)).toBe(1)
+    expect(world.rows(unaddressed)).toBe(0)
+    expect(world.state().cursors[thread]).toBe(unaddressed.id)
+    expect(world.logs).toContainEqual(expect.stringContaining('delivered=1 dropped_by_rule=1 failed=0'))
+    expect(await pipeline.catchupIntake(addressed)).toBe('done')
+    expect(await pipeline.catchupIntake(unaddressed)).toBe('dropped')
+    expect(world.handledCount(addressed)).toBe(1)
+  })
+
+  test('FLY-6988 R13: catch-up preserves cached live results without rehandling', async () => {
+    const world = new World(T0 + 60_000)
+    const thread = world.addThread(T0 - HOUR)
+    world.writeState({ liveThroughMs: T0, heard: { [thread]: T0 } })
+    const accepted = world.post(thread, T0 + 10_000)
+    const dropped = world.post(thread, T0 + 20_000)
+    const seen: string[] = []
+    const { live, ready } = world.start('enabled', LEAD, async msg => {
+      seen.push(msg.id)
+      return msg === accepted ? world.handle(msg) : 'dropped'
+    })
+    await live(accepted)
+    await live(dropped)
+    await ready()
+    expect(seen).toEqual([accepted.id, dropped.id])
+    expect(world.rows(accepted)).toBe(1)
+    expect(world.rows(dropped)).toBe(0)
+    expect(world.logs).toContainEqual(expect.stringContaining('delivered=1 dropped_by_rule=1 failed=0'))
   })
 
   test('T2 live and catch-up meeting the same message run handleInbound once', async () => {
@@ -1128,7 +1180,7 @@ describe('FLY-5394 code review round 1 fixes', () => {
 
   test('F2 a retried roundtable message keeps its first admission instead of spending the budget again', () => {
     const cfg = { channelId: 'rt', replyInThread: true, autoContinue: true, budgetN: 1 }
-    const input = { threadId: 't', authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isMember: true }
+    const input = { threadId: 't', authorIsSelf: false, authorIsBot: true, authorIsHuman: false, isExplicitMention: false, isDirectMention: false, isMember: true }
     const attempt = (memo: AdmissionMemo | undefined, store: ReturnType<typeof createThreadBudgetStore>, durable: boolean) => {
       const admitted = memo?.has('m') ? true : decideTopicThreadHandling(input, store, cfg).handle
       if (!admitted) return 'dropped'

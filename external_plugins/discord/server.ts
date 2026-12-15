@@ -911,9 +911,9 @@ async function gate(msg: Message): Promise<GateResult> {
     return decision.handle ? { action: 'deliver', access } : { action: 'drop' }
   }
   // FLY-314 Part(b): inside a roundtable TOPIC THREAD, members may continue the
-  // discussion WITHOUT being @-mentioned, bounded by the anti-loop budget. ALL
-  // decision logic (incl "bot @ consumes budget, never bypasses") is in the pure
-  // policy module. RT_CFG unset OR autoContinue off → falls back to mention-required
+  // discussion WITHOUT being @-mentioned within the anti-loop budget. With no
+  // budget left, the policy admits bot messages that directly mention this user.
+  // RT_CFG unset OR autoContinue off → falls back to mention-required
   // (byte-compat: roundtable policy is requireMention=true).
   if (
     RT_CFG &&
@@ -952,6 +952,7 @@ async function gate(msg: Message): Promise<GateResult> {
         authorIsBot,
         authorIsHuman: !authorIsBot,
         isExplicitMention: mentioned,
+        isDirectMention: !!client.user && msg.mentions.users.has(client.user.id),
         isMember,
       },
       rtBudget,
@@ -1774,14 +1775,14 @@ attachSelfAuthorFilter<Message>(client, selfAuthorFilter, {
   },
 })
 
-// Returns 'done' once the message is durably recorded or deliberately dropped,
-// 'failed' when it could not be recorded (FLY-5394 catch-up reads it again).
+// 'done' means accepted, 'dropped' means filtered by gate, and 'failed' is
+// retryable through FLY-5394 catch-up.
 async function handleInbound(msg: Message, origin: 'live' | 'catchup'): Promise<IntakeOutcome> {
   const result = await gate(msg)
 
   if (result.action === 'drop') {
     roundtableAdmissions.forget(msg.id)
-    return 'done'
+    return 'dropped'
   }
 
   if (result.action === 'pair') {
