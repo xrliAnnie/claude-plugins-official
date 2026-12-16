@@ -6,15 +6,12 @@
  *     delivered to the agent with chat_id rewritten to the topic thread id (== the
  *     source message id — the Discord "thread from message" invariant), so the agent's
  *     reply lands INSIDE the thread instead of flat in the parent.
- *  2. no-@ in-thread continuation with a BOUNDED anti-loop budget. The central safety
- *     contract (Codex design review R1#1): inside a topic thread, ANY bot-authored
- *     trigger — even one that @-mentions this bot or quote-replies to it — consumes a
- *     finite per-thread budget and CANNOT reset or bypass it. The budget resets ONLY on
- *     a non-bot human message (or operator override / a brand-new top-level topic, which
- *     a fresh thread provides naturally). => bot-only loops terminate in <= budget steps.
+ *  2. FLY-314 R1#1 / FLY-6988: per Lead and topic thread, at most the configured
+ *     number of unaddressed bot messages are admitted between budget resets. A direct
+ *     Discord user mention remains eligible after exhaustion and never refills the
+ *     budget. Human messages and topic engagement can reset it.
  *
- * This module is intentionally free of any Discord/network side effects so the loop
- * proof can be exhaustively unit-tested (including the 2-bot adversarial case).
+ * This policy does not make network requests.
  */
 
 export interface RoundtableConfig {
@@ -32,8 +29,7 @@ export interface RoundtableConfig {
 }
 
 /** FLY-676 — default per-thread bot-only anti-loop budget. Raised from 2 → 12 so a natural
- * multi-turn back-and-forth between thread members is not cut off, while a runaway bot-only
- * loop still terminates in <= 12 steps per Lead (reset only by a human message / new topic).
+ * multi-turn back-and-forth between thread members is not cut off, with at most 12 unaddressed bot continuations per Lead between resets.
  * The budget is the structural FLY-220 circuit-breaker; the small 2 was a QA-only conservative
  * default that, once member-follow went default-on (FLY-676), would have truncated real talk. */
 export const DEFAULT_ROUNDTABLE_THREAD_BUDGET = 12;
@@ -349,7 +345,7 @@ export function wantsDecisionThreadNote(
 }
 
 /** Opaque per-thread budget store (process-local; cleared on restart = safe side:
- * a restart returns the thread to mention-required until a fresh human/@ reset). */
+ * a restart returns the thread to requiring a direct user mention until the budget is seeded). */
 export interface ThreadBudgetStore {
 	budgets: Map<string, number>;
 }
@@ -362,7 +358,7 @@ export function createThreadBudgetStore(): ThreadBudgetStore {
  * a new top-level topic the Lead engages (its reply is routed into the thread) or a
  * non-bot human message. A bot-authored trigger must NEVER seed — see
  * decideTopicThreadHandling (Codex code review R1#1): a missing entry on a bot trigger
- * means "exhausted/drop", so process restart / state loss is NOT an implicit reset.
+ * means "exhausted", so a restart never grants a fresh budget.
  */
 export function seedThreadBudget(
 	store: ThreadBudgetStore,
@@ -381,9 +377,10 @@ export interface TopicThreadHandlingInput {
 	/** Message author is a non-bot human (= !authorIsBot for a real author). */
 	authorIsHuman: boolean;
 	/** This bot is explicitly pointed at (Discord mentions array, <@id> token, or a
-	 * quote-reply to one of this bot's messages). NOTE: an explicit mention from a BOT
-	 * does NOT bypass the budget (R1#1). */
+	 * quote-reply to one of this bot's messages). */
 	isExplicitMention: boolean;
+	/** Discord includes this bot in the message's user mentions. */
+	isDirectMention: boolean;
 	/** This bot is a member of the thread. undefined = unknown → fail-closed. */
 	isMember: boolean | undefined;
 }
@@ -416,21 +413,16 @@ export function decideTopicThreadHandling(
 		return { handle: input.isMember === true || input.isExplicitMention };
 	}
 
-	// (2) FLY-676: BOT author who is a PROVEN MEMBER follows the thread WITHOUT a fresh @,
-	//     bounded by the per-thread anti-loop budget. This is the real new behavior — an active
-	//     participant keeps the back-and-forth going (the bug Annie observed: members had to be
-	//     @-mentioned every line). Default-on; `autoContinue=0` (kill-switch) routes to (3).
-	//     An explicit @ also CONSUMES budget — it never bypasses or resets it (FLY-314 R1#1);
-	//     a MISSING entry means "exhausted" (NOT a fresh budget), so a process restart / state
-	//     loss / an un-seeded initiator falls on the safe side (the thread returns to
-	//     mention-required until a human / new-topic / initiator-seed reset).
+	// (2) Members may follow bot messages within the budget (FLY-676). Every bot
+	//     message consumes a slot when one is available. At zero (including after
+	//     restart) only a direct user mention is admitted, with no refill (FLY-6988).
 	if (cfg.autoContinue && input.isMember === true) {
 		const remaining = store.budgets.get(input.threadId) ?? 0;
 		if (remaining > 0) {
 			store.budgets.set(input.threadId, remaining - 1);
 			return { handle: true };
 		}
-		return { handle: false };
+		return { handle: input.isDirectMention };
 	}
 
 	// (3) Everyone else — a non-member / unknown-membership bot, OR autoContinue off (the
@@ -448,10 +440,9 @@ export function decideTopicThreadHandling(
  *
  * The Lead that STARTS a top-level roundtable topic filters out its own post (echo immunity),
  * so it never seeds via the inbound topic-engage path (`server.ts` only seeds when a top-level
- * inbound is routed to a thread). Under the (2) member-budget path it would then drop the
- * sibling's first reply — even an explicit @ — because its budget is missing (= exhausted).
- * Fix: when a Lead sends to the roundtable PARENT channel (a top-level topic; the future thread
- * id == the sent message id), seed its budget so it can hear the replies it asked for. Only
+ * inbound is routed to a thread). Seed the budget when a Lead sends to the roundtable
+ * PARENT channel (a top-level topic; the future thread id == the sent message id) so it
+ * can hear unaddressed replies. Only
  * when autoContinue is on (the budget path is active). `server.ts` is the thin glue that, on a
  * successful parent-channel send, calls `seedThreadBudget` for the returned message id(s).
  *
