@@ -14,6 +14,7 @@ import {
   parseSpoolIntent,
   resolveFounderId,
   resolveFounderIdForMode,
+  resolveLeadTransport,
   resolveRecorderMode,
   type BeginArgs,
 } from './chat-receipt-recorder'
@@ -41,7 +42,35 @@ describe('resolveRecorderMode', () => {
       commCli: '/opt/flywheel-comm.js',
       dbPath: '/tmp/comm.db',
       leadId: 'flywheel-eng-lead',
+      transport: 'local',
     })
+  })
+
+  // FLY-8212: the same cases as flywheel-comm's resolveLeadTransport.
+  it.each([
+    [{}, 'local'],
+    [{ FLYWHEEL_LEAD_REMOTE_FILE: '/x/remote.json' }, 'remote'],
+    [{ FLYWHEEL_LEAD_REMOTE_FILE: '/x/remote.json', FLYWHEEL_LEAD_REMOTE: '1' }, 'remote'],
+    [{ FLYWHEEL_LEAD_REMOTE: '1' }, 'unavailable'],
+    [{ FLYWHEEL_LEAD_REMOTE_FILE: '  ', FLYWHEEL_LEAD_REMOTE: '1' }, 'unavailable'],
+    [{ FLYWHEEL_LEAD_REMOTE_FILE: '' }, 'local'],
+    [{ FLYWHEEL_LEAD_REMOTE: '0' }, 'local'],
+  ] as const)('FLY-8212 transport %o is %s', (env, expected) => {
+    expect(resolveLeadTransport(env)).toBe(expected)
+  })
+
+  it.each([
+    { FLYWHEEL_LEAD_REMOTE_FILE: '/x/remote.json' },
+    { FLYWHEEL_LEAD_REMOTE_FILE: '', FLYWHEEL_LEAD_REMOTE: '1' },
+  ])('FLY-8212 takes the Bridge path without a local DB: %o', env => {
+    expect(resolveRecorderMode({ ...enabledEnv, ...env })).toEqual({
+      kind: 'enabled',
+      commCli: '/opt/flywheel-comm.js',
+      leadId: 'flywheel-eng-lead',
+      transport: 'bridge',
+    })
+    expect(resolveRecorderMode({ FLYWHEEL_LEAD_ID: 'l', ...env }))
+      .toEqual({ kind: 'broken', missing: ['FLYWHEEL_COMM_CLI'] })
   })
 
   it('keeps stock and intentionally isolated installs byte-compatible', () => {
@@ -62,6 +91,7 @@ describe('resolveRecorderMode', () => {
       commCli: '/opt/flywheel-comm.js',
       dbPath: '/tmp/comm.db',
       leadId: 'flywheel-eng-lead',
+      transport: 'local',
     })
   })
 

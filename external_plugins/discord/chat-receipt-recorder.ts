@@ -2,8 +2,16 @@ export type RecorderMode =
   | {
       kind: 'enabled'
       commCli: string
-      dbPath: string
       leadId: string
+      transport: 'local'
+      dbPath: string
+    }
+  | {
+      // FLY-8212: a Lead on another machine; chat-ingest asks the Bridge.
+      kind: 'enabled'
+      commCli: string
+      leadId: string
+      transport: 'bridge'
     }
   | {
       kind: 'disabled'
@@ -104,6 +112,15 @@ function present(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined
 }
 
+// FLY-8212: same table as flywheel-comm's resolveLeadTransport. The marker
+// without a file must fail at the Bridge path, never fall back to a local DB.
+export function resolveLeadTransport(
+  env: Record<string, string | undefined>,
+): 'local' | 'remote' | 'unavailable' {
+  if (present(env.FLYWHEEL_LEAD_REMOTE_FILE)) return 'remote'
+  return env.FLYWHEEL_LEAD_REMOTE === '1' ? 'unavailable' : 'local'
+}
+
 export function resolveRecorderMode(
   env: Record<string, string | undefined>,
 ): RecorderMode {
@@ -114,9 +131,10 @@ export function resolveRecorderMode(
     return { kind: 'disabled', reason: 'isolated' }
   }
 
+  const remote = resolveLeadTransport(env) !== 'local'
   const capability = {
     FLYWHEEL_COMM_CLI: present(env.FLYWHEEL_COMM_CLI),
-    FLYWHEEL_COMM_DB: present(env.FLYWHEEL_COMM_DB),
+    ...(remote ? {} : { FLYWHEEL_COMM_DB: present(env.FLYWHEEL_COMM_DB) }),
     FLYWHEEL_LEAD_ID: present(env.FLYWHEEL_LEAD_ID),
   }
   if (Object.values(capability).every(value => value === undefined)) {
@@ -127,12 +145,14 @@ export function resolveRecorderMode(
     .map(([name]) => name)
   if (missing.length > 0) return { kind: 'broken', missing }
 
-  return {
-    kind: 'enabled',
+  const enabled = {
+    kind: 'enabled' as const,
     commCli: capability.FLYWHEEL_COMM_CLI as string,
-    dbPath: capability.FLYWHEEL_COMM_DB as string,
     leadId: capability.FLYWHEEL_LEAD_ID as string,
   }
+  return remote
+    ? { ...enabled, transport: 'bridge' }
+    : { ...enabled, transport: 'local', dbPath: capability.FLYWHEEL_COMM_DB as string }
 }
 
 function dotenvValue(text: string, key: string): string | undefined {

@@ -17,6 +17,7 @@ import {
   buildBeginArgs,
   parseRejectedIntent,
   parseSpoolIntent,
+  resolveLeadTransport,
   type BeginArgs,
   type RecorderMode,
   type RejectedIntentV1,
@@ -65,7 +66,8 @@ export function resolveMailboxReadback(
   homeDir: string,
 ): MailboxReadback | undefined {
   const leadId = env.FLYWHEEL_LEAD_ID?.trim()
-  if (!leadId) return
+  // FLY-8212: a remote Lead has no local mailbox to read back.
+  if (!leadId || resolveLeadTransport(env) !== 'local') return
   const dbPath = env.FLYWHEEL_COMM_DB?.trim()
   if (dbPath) return { dbPath, leadId }
 
@@ -132,7 +134,9 @@ export class ChatIngestRuntime {
 
   constructor(opts: ChatIngestRuntimeOptions) {
     this.mode = opts.mode
-    this.mailboxReadback = opts.mode.kind === 'enabled' ? opts.mode : opts.mailboxReadback
+    this.mailboxReadback = opts.mode.kind !== 'enabled'
+      ? opts.mailboxReadback
+      : opts.mode.transport === 'local' ? opts.mode : undefined
     this.clearRejectedReaction = opts.clearRejectedReaction
     this.runCommand = opts.runCommand ?? runCommand
     this.now = opts.now ?? (() => new Date())
@@ -577,8 +581,7 @@ export class ChatIngestRuntime {
       'node',
       this.mode.commCli,
       'chat-ingest',
-      '--db',
-      this.mode.dbPath,
+      ...(this.mode.transport === 'bridge' ? ['--remote'] : ['--db', this.mode.dbPath]),
       ...ingestFlags(begin, this.founderId),
       ...extraFlags,
     ]
