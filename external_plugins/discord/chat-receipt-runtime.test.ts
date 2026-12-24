@@ -127,9 +127,10 @@ function writeRejected(dir: string, intent: ReturnType<typeof rejectedIntent>): 
   return path
 }
 
-function enabledMode(): Extract<RecorderMode, { kind: 'enabled' }> {
+function enabledMode(): Extract<RecorderMode, { kind: 'enabled'; transport: 'local' }> {
   return {
     kind: 'enabled',
+    transport: 'local',
     commCli: '/opt/flywheel-comm.js',
     dbPath: join(tempDir(), 'comm.db'),
     leadId: begin.leadId,
@@ -919,5 +920,76 @@ describe('durable Discord ingest runtime', () => {
       stateDir: tempDir(),
     })
     expect(await isolated.holdInbound(undefined)).toEqual({ delivery: 'legacy', durable: true })
+  })
+})
+
+describe('FLY-8212 remote Lead', () => {
+  const remoteEnv = (file: string, dbPath: string) => ({
+    FLYWHEEL_COMM_CLI: '/opt/flywheel-comm.js',
+    FLYWHEEL_COMM_DB: dbPath,
+    FLYWHEEL_LEAD_ID: begin.leadId,
+    FLYWHEEL_LEAD_REMOTE_FILE: file,
+    FLYWHEEL_LEAD_REMOTE: '1',
+  })
+
+  // A filtered-away credential must never reach the database left on this machine.
+  it.each([
+    ['a credential file', '/x/remote.json'],
+    ['the marker alone', ''],
+  ])('with %s hands in over --remote and keeps the intent until it succeeds', async (_name, file) => {
+    const dir = tempDir()
+    const calls: string[][] = []
+    let exitCode = 75
+    const env = remoteEnv(file, join(dir, 'comm.db'))
+    const runtime = new ChatIngestRuntime({
+      mode: resolveRecorderMode(env),
+      stateDir: dir,
+      runCommand: async argv => {
+        calls.push(argv)
+        return exitCode === 0 ? result(JSON.stringify({ lane: 'inserted_inbox' })) : result('', exitCode)
+      },
+      log: () => {},
+      setTimer: () => 1 as unknown as ReturnType<typeof setTimeout>,
+      clearTimer: () => {},
+    })
+    const intent = join(dir, 'chat-receipt-spool', 'ingest', `${begin.messageId}.json`)
+
+    expect(await runtime.acceptInbound(begin)).toEqual({ delivery: 'mailbox', durable: true })
+    expect(existsSync(intent)).toBe(true)
+    exitCode = 0
+    expect(await runtime.acceptInbound(begin)).toEqual({ delivery: 'mailbox', durable: true })
+    expect(existsSync(intent)).toBe(false)
+    for (const argv of calls) {
+      expect(argv).toContain('--remote')
+      expect(argv).not.toContain('--db')
+    }
+  })
+
+  // An accepted row in a stale local database would clear the reaction if it were read.
+  it.each([
+    ['enabled', { FLYWHEEL_LEAD_REMOTE_FILE: '/x/remote.json' }],
+    ['broken wiring', { FLYWHEEL_COMM_CLI: '', FLYWHEEL_LEAD_REMOTE_FILE: '', FLYWHEEL_LEAD_REMOTE: '1' }],
+  ])('never reads a local database (%s)', async (_name, over) => {
+    const dir = tempDir()
+    const db = mailboxFixture(dir)
+    db.run("INSERT INTO mailbox VALUES (?, ?, 'lead', 'discord_chat', 'inbox', 'model', 'QUEUED', NULL, NULL)", [
+      `chat:${begin.leadId}:${begin.messageId}`, begin.leadId,
+    ])
+    db.close()
+    const env = { ...remoteEnv('', join(dir, 'comm.db')), ...over }
+    const mode = resolveRecorderMode(env)
+    expect(resolveMailboxReadback(env, dir)).toBeUndefined()
+    const reactions: string[] = []
+    const runtime = new ChatIngestRuntime({
+      mode,
+      stateDir: dir,
+      mailboxReadback: mode.kind === 'broken' ? resolveMailboxReadback(env, dir) : undefined,
+      clearRejectedReaction: async () => { reactions.pop() },
+      log: () => {},
+    })
+    await runtime.reportRejected(begin.originChannelId, begin.messageId, async () => {
+      reactions.push(REJECTED_REACTION)
+    })
+    expect(reactions).toEqual([REJECTED_REACTION])
   })
 })
