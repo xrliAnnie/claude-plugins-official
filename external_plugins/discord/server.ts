@@ -50,11 +50,13 @@ import {
   deliveryReplyToDescription,
   deliveryReplyToolDescription,
   resolveFounderIdForMode,
+  resolveLeadTransport,
   resolveRecorderMode,
   type BeginArgs,
   type RejectedIntentV1,
   type RejectedRoutingMeta,
 } from './chat-receipt-recorder'
+import { leadApiReplyGuard } from './reply-guard-remote'
 import { ChatIngestRuntime, resolveMailboxReadback } from './chat-receipt-runtime'
 import { resolveGroupMentionPatterns } from './mention-patterns'
 import {
@@ -321,13 +323,18 @@ async function callReplyGuard(
   const apiToken = process.env.TEAMLEAD_API_TOKEN
   const leadId = process.env.LEAD_ID
   const projectName = process.env.PROJECT_NAME
+  // FLY-8342: a Lead on another machine has no Bridge URL or master token.
+  const local = resolveLeadTransport(process.env) === 'local'
   // Not wired (running outside a Flywheel Lead) -> guard disabled (fail open).
-  if (!bridgeUrl || !apiToken || !leadId || !projectName) return null
+  if (!leadId || !projectName || (local && (!bridgeUrl || !apiToken))) return null
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 1500)
   try {
-    const res = await fetch(`${bridgeUrl}/api/discord/reply-guard`, {
+    // Remote: the same request through `lead-api`, inside the same deadline.
+    // Without its credential it throws into the unreachable-Bridge branch.
+    const send = local ? fetch : leadApiReplyGuard(process.env)
+    const res = await send(`${bridgeUrl}/api/discord/reply-guard`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
