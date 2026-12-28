@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'bun:test'
 import { RateLimitError } from '@discordjs/rest'
-import { buildChunkPayload, sendReplyChunks, type SendPayload } from './reply-send'
+import { buildChunkPayload, sendReplyChunks, shouldSilenceReplyPing, type SendPayload } from './reply-send'
 import type { SendWithRetryOpts } from './retry'
 
 // Immediate (no real wait) retry config for tests.
@@ -222,5 +222,56 @@ describe('sendReplyChunks', () => {
     )
     expect(ids).toEqual(['x'])
     expect(calls).toBe(2)
+  })
+})
+
+describe('FLY-8849 quoting the founder outside the ping list', () => {
+  const founder = '400000000000000004'
+  const base = {
+    replyTo: 'm1',
+    replyMode: 'first' as const,
+    pingChannels: ['111111111111111111'],
+    channelId: '222222222222222222',
+    founderId: founder,
+  }
+  const reads: string[] = []
+  const by = (author: string | undefined) => async (id: string) => {
+    reads.push(id)
+    return author
+  }
+
+  it('silences only a founder quote in a channel off the list', async () => {
+    expect(await shouldSilenceReplyPing({ ...base, fetchAuthorId: by(founder) })).toBe(true)
+    expect(await shouldSilenceReplyPing({ ...base, fetchAuthorId: by('555555555555555555') })).toBe(false)
+    expect(await shouldSilenceReplyPing({ ...base, fetchAuthorId: by(undefined) })).toBe(false)
+    expect(await shouldSilenceReplyPing({ ...base, fetchAuthorId: async () => { throw new Error('Unknown Message') } })).toBe(false)
+  })
+
+  it('does not even read the quoted message when nothing could be silenced', async () => {
+    reads.length = 0
+    for (const patch of [
+      { pingChannels: undefined },
+      { replyTo: undefined },
+      { replyMode: 'off' as const },
+      { channelId: '111111111111111111' },
+      { channelId: null },
+      { founderId: undefined },
+    ])
+      expect(await shouldSilenceReplyPing({ ...base, ...patch, fetchAuthorId: by(founder) })).toBe(false)
+    expect(reads).toEqual([])
+  })
+
+  it('turns off the quoted-author ping only on chunks that quote, keeping typed mentions', () => {
+    const opts = { files: [], reply_to: 'm1', replyMode: 'first' as const, silenceReplyPing: true }
+    expect(buildChunkPayload(0, ['a', 'b'], opts)).toEqual({
+      content: 'a',
+      reply: { messageReference: 'm1', failIfNotExists: false },
+      allowedMentions: { parse: ['users', 'roles', 'everyone'], repliedUser: false },
+    })
+    expect(buildChunkPayload(1, ['a', 'b'], opts)).toEqual({ content: 'b' })
+    expect(buildChunkPayload(0, ['a'], { ...opts, silenceReplyPing: false })).toEqual({
+      content: 'a',
+      reply: { messageReference: 'm1', failIfNotExists: false },
+    })
   })
 })

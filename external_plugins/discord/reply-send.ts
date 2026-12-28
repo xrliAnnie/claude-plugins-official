@@ -12,6 +12,7 @@ export interface SendPayload {
   content: string
   files?: string[]
   reply?: { messageReference: string; failIfNotExists: boolean }
+  allowedMentions?: { parse: ('users' | 'roles' | 'everyone')[]; repliedUser: boolean }
 }
 
 /** The Discord response fields used to prove that a reply reference persisted. */
@@ -25,6 +26,8 @@ export interface ReplyChunkOpts {
   reply_to?: string
   replyMode: 'off' | 'first' | 'all'
   failIfNotExists?: boolean
+  /** FLY-8849: quote without pinging the quoted author; typed mentions still ping. */
+  silenceReplyPing?: boolean
 }
 
 /**
@@ -45,6 +48,34 @@ export function buildChunkPayload(
     ...(shouldReplyTo
       ? { reply: { messageReference: opts.reply_to as string, failIfNotExists: opts.failIfNotExists ?? false } }
       : {}),
+    ...(shouldReplyTo && opts.silenceReplyPing
+      ? { allowedMentions: { parse: ['users', 'roles', 'everyone'], repliedUser: false } }
+      : {}),
+  }
+}
+
+/**
+ * FLY-8849: whether a quote reply should leave the founder unpinged.
+ * `pingChannels` is the Bridge's list of channels that may still ping the
+ * founder. Without it, or when the quoted message cannot be read, the reply
+ * goes out as before.
+ */
+export async function shouldSilenceReplyPing(input: {
+  replyTo: string | undefined
+  replyMode: 'off' | 'first' | 'all'
+  pingChannels: readonly string[] | undefined
+  /** The target channel, or a thread's parent channel. */
+  channelId: string | null
+  founderId: string | undefined
+  fetchAuthorId: (messageId: string) => Promise<string | undefined>
+}): Promise<boolean> {
+  const { replyTo, replyMode, pingChannels, channelId, founderId } = input
+  if (!replyTo || replyMode === 'off' || !pingChannels || !channelId || !founderId) return false
+  if (pingChannels.includes(channelId)) return false
+  try {
+    return (await input.fetchAuthorId(replyTo)) === founderId
+  } catch {
+    return false
   }
 }
 
