@@ -41,7 +41,7 @@ import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, statSync, 
 import { homedir } from 'os'
 import { join, sep } from 'path'
 import { parseIntInRange, type SendWithRetryOpts } from './retry'
-import { sendReplyChunks } from './reply-send'
+import { sendReplyChunks, shouldSilenceReplyPing } from './reply-send'
 import {
   REJECTED_REACTION,
   buildBeginArgs,
@@ -312,10 +312,15 @@ interface GuardDeny {
   guidance?: string
 }
 
+/** FLY-8849: what one reply learns from its own guard call; never kept between calls. */
+interface ReplyPolicy {
+  founderPingChannels?: string[]
+}
+
 async function callReplyGuard(
   chatId: string,
   text: string,
-  opts?: { roundtableThread?: boolean },
+  opts?: { roundtableThread?: boolean; policy?: ReplyPolicy },
 ): Promise<GuardDeny | null> {
   const bridgeUrl = process.env.BRIDGE_URL
   const apiToken = process.env.TEAMLEAD_API_TOKEN
@@ -352,6 +357,10 @@ async function callReplyGuard(
       reason?: string
       issues?: string[]
       guidance?: string
+      founderPingChannels?: string[]
+    }
+    if (opts?.policy && Array.isArray(decision.founderPingChannels)) {
+      opts.policy.founderPingChannels = decision.founderPingChannels
     }
     if (decision && decision.allow === false) {
       return {
@@ -1149,7 +1158,7 @@ const mcp = new Server(
       '',
       deliveryInboundInstruction(),
       '',
-      'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions, and edit_message for interim progress updates. Edits don\'t trigger push notifications — when a long task completes, send a new reply so the user\'s device pings.',
+      'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions, and edit_message for interim progress updates. Edits don\'t trigger push notifications.',
       '',
       "fetch_messages pulls real Discord history. Discord's search API isn't available to bots — if the user asks you to find an old message, fetch more history or ask them roughly when it was.",
       '',
@@ -1351,7 +1360,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'edit_message',
-      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings.',
+      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1447,10 +1456,12 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // FLY-314 R1#3: a roundtable topic thread is an explicit fail-open class (like
         // the FLY-173 core-channel) so a transient Bridge outage cannot block in-thread
         // discussion that naturally carries FLY/GEO issue ids.
+        const policy: ReplyPolicy = {}
         const guardDeny = await callReplyGuard(chat_id, text, {
           roundtableThread:
             !!RT_CFG &&
             (rtRedirectedSource.has(chat_id) || rtMemberThreads.has(chat_id)),
+          policy,
         })
         if (guardDeny) return guardDenyResult(guardDeny)
 
@@ -1472,6 +1483,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const strictParentReply = !!RT_CFG && chat_id === RT_CFG.channelId && !!reply_to
         const replyMode = strictParentReply ? 'all' : access.replyToMode ?? 'first'
         const chunks = chunk(text, limit, mode)
+        // FLY-8849: outside the ping list, quoting the founder does not ping the founder.
+        const silenceReplyPing = await shouldSilenceReplyPing({
+          replyTo: reply_to,
+          replyMode,
+          pingChannels: policy.founderPingChannels,
+          channelId: ch.isThread() ? ch.parentId : ch.id,
+          founderId: FOUNDER_ID,
+          fetchAuthorId: async id => (await ch.messages.fetch(id)).author.id,
+        })
         // FLY-306: send each chunk with bounded retry on transient failures.
         // The loop advances only on a successful send, so chunks already
         // delivered are never re-sent. A single chunk's retry is still
@@ -1485,7 +1505,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             () => ch.send(payload),
           ),
           chunks,
-          { files, reply_to, replyMode, ...(strictParentReply ? { failIfNotExists: true } : {}) },
+          { files, reply_to, replyMode, silenceReplyPing, ...(strictParentReply ? { failIfNotExists: true } : {}) },
           replyRetryOpts,
           noteSent,
         )
