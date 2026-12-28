@@ -359,7 +359,7 @@ async function callReplyGuard(
       guidance?: string
       founderPingChannels?: string[]
     }
-    if (opts?.policy && Array.isArray(decision.founderPingChannels)) {
+    if (opts?.policy && Array.isArray(decision?.founderPingChannels)) {
       opts.policy.founderPingChannels = decision.founderPingChannels
     }
     if (decision && decision.allow === false) {

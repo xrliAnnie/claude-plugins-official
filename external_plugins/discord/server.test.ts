@@ -457,7 +457,7 @@ describe("FLY-8849 the reply tool and the founder ping list", () => {
       .replace(/\n\}\)\n$/, "\n}\n"),
   );
 
-  function fixture(options: { guard?: () => Promise<Response>; replyToMode?: string } = {}) {
+  function fixture(options: { guard?: () => Promise<Response>; replyToMode?: string; issueToken?: boolean } = {}) {
     const sent: unknown[] = [];
     const edits: unknown[] = [];
     const reads: string[] = [];
@@ -480,7 +480,7 @@ describe("FLY-8849 the reply tool and the founder ping list", () => {
     const callReplyGuard = new Function("process", "fetch", "localHasIssueToken", "isCoreChannel", `${guardCode}; return callReplyGuard`)(
       { env: { BRIDGE_URL: "http://bridge", TEAMLEAD_API_TOKEN: "t", LEAD_ID: "l", PROJECT_NAME: "p" }, stderr: { write() {} } },
       async (_url: string, init: RequestInit) => { guardCalls.push(String(init.body)); return answer(); },
-      () => false,
+      () => !!options.issueToken,
       () => false,
     );
     const deps: Record<string, unknown> = {
@@ -541,6 +541,12 @@ describe("FLY-8849 the reply tool and the founder ping list", () => {
       await f.call("reply", { chat_id: offList, text: "a", reply_to: "from-founder" });
       expect(f.sent).toEqual([{ content: "a", reply: reference("from-founder") }]);
     }
+  });
+
+  test("a guard answer of null still allows an issue-bearing reply, as before", async () => {
+    const f = fixture({ guard: async () => Response.json(null), issueToken: true });
+    await f.call("reply", { chat_id: offList, text: "a", reply_to: "from-founder" });
+    expect(f.sent).toEqual([{ content: "a", reply: reference("from-founder") }]);
   });
 
   test("an edit running between a reply's guard call and its send changes nothing", async () => {
