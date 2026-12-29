@@ -973,11 +973,15 @@ async function gate(msg: Message): Promise<GateResult> {
   // `resolveGroupMentionPatterns` at BOTH isMentioned call sites (above + here) — a
   // deliberate, controlled marker can't false-positive on a helper definition or a
   // half-finished impl the way a code-shape grep can (Codex FLY-898 R2 MEDIUM).
-  if (
-    requireMention &&
-    !(await isMentioned(msg, resolveGroupMentionPatterns(policy, access)))
-  ) {
-    return { action: 'drop' }
+  if (requireMention) {
+    if (msg.channel.isThread() && groupAllowFrom.length > 0 && client.user) {
+      // FLY-8941: a group that names people in allowFrom routes its threads by who opened them.
+      // The opener hears those people without an @; anyone else needs Discord's own mention.
+      const mine = msg.channel.ownerId === client.user.id && !msg.author.bot
+      if (!mine && !msg.mentions.has(client.user)) return { action: 'drop' }
+    } else if (!(await isMentioned(msg, resolveGroupMentionPatterns(policy, access)))) {
+      return { action: 'drop' }
+    }
   }
   return { action: 'deliver', access }
 }
