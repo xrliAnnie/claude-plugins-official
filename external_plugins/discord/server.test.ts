@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import { roundtableParentReplyHint } from "./roundtable-thread-policy";
 import { SelfAuthorFilter, attachSelfAuthorFilter } from "./self-author-filter";
 import { AdmissionMemo, createIntakePipeline } from "./inbound-catchup";
+import { resolveGroupMentionPatterns } from "./mention-patterns";
 import { createThreadBudgetStore, decideDecisionRoomThreadHandling, decideTopicThreadHandling, isDecisionRoomThread, isRoundtableTopicThread, seedThreadBudget } from "./roundtable-thread-policy";
 
 // Exercise the real server functions without opening Discord or the MCP process.
@@ -432,5 +433,86 @@ describe("FLY-6555 server wiring of the closeout note", () => {
     const after = source.slice(source.indexOf("  const inboundMeta"));
     expect(after).toContain("text: inboundText,");
     expect(after).toContain("content: inboundText,");
+  });
+});
+
+describe("FLY-8941 real gate() — threads of a group that names people in allowFrom", () => {
+  const start = source.indexOf("async function gate(msg: Message): Promise<GateResult> {");
+  const end = source.indexOf("\n// The /discord:access skill", start);
+  const gateCode = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const self = "100000000000000001";
+  const peer = "100000000000000002";
+  const founder = "100000000000000009";
+  const stranger = "100000000000000007";
+  const access = (groups: Record<string, unknown>) => ({ dmPolicy: "allowlist", allowFrom: [], groups, pending: {}, mentionPatterns: ["\\bAriel\\b"] });
+  const daily = { requireMention: true, allowFrom: [founder] };
+  // The real isMentioned runs too: names, reply references and forwards must all
+  // be judged by the code the gate actually calls.
+  const build = (current: ReturnType<typeof access>, sent: string[] = []) =>
+    new Function("loadAccess", "pruneExpired", "saveAccess", "ChannelType", "RT_CFG", "client",
+      "resolveGroupMentionPatterns", "recentSentIds", `${gateCode}; return gate`)(
+      () => current, () => false, () => {}, { DM: 1 }, undefined, { user: { id: self } },
+      resolveGroupMentionPatterns, new Set(sent));
+  const msg = (opts: { ownerId?: string | null; thread?: boolean; author?: { id: string; bot: boolean }; content?: string; pings?: string[]; refId?: string; refAuthor?: string } = {}) => {
+    const thread = opts.thread ?? true;
+    return {
+      id: "900000000000000003", channelId: thread ? "thread-1" : "daily", content: opts.content ?? "hello",
+      author: opts.author ?? { id: founder, bot: false },
+      channel: { type: thread ? 11 : 0, isThread: () => thread, parentId: thread ? "daily" : null, ownerId: thread ? opts.ownerId ?? null : null },
+      // Discord's own list: direct @, @everyone, a role, or a reply that pings.
+      mentions: { has: (user: { id: string }) => (opts.pings ?? []).includes(user.id) },
+      reference: opts.refId ? { messageId: opts.refId } : null,
+      fetchReference: async () => ({ author: { id: opts.refAuthor ?? peer } }),
+    };
+  };
+  const action = async (gate: (m: unknown) => Promise<{ action: string }>, m: unknown) => (await gate(m)).action;
+
+  test("a thread this bot opened delivers a listed person without @", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ ownerId: self }))).toBe("deliver");
+  });
+
+  test("a thread another bot opened needs Discord's own mention: a name in the text is not one", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ ownerId: peer }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, content: "Ariel 那份呢" }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, pings: [self] }))).toBe("deliver");
+  });
+
+  test("a thread the person opened herself, or with an unknown owner, needs the mention too", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ ownerId: founder }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: null }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: founder, pings: [self] }))).toBe("deliver");
+  });
+
+  test("in another bot's thread, forwarding or quietly quoting this bot's message is not a mention", async () => {
+    const gate = build(access({ daily }), ["800000000000000001"]);
+    const forward = msg({ ownerId: peer, content: "", refId: "800000000000000001", refAuthor: self });
+    expect(await action(gate, forward)).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, refId: "800000000000000001", refAuthor: self }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, refId: "800000000000000001", refAuthor: self, pings: [self] }))).toBe("deliver");
+  });
+
+  test("a name in the text still calls this bot at the top level of the same channel", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ thread: false, content: "Ariel 今天的呢" }))).toBe("deliver");
+    expect(await action(gate, msg({ thread: false }))).toBe("drop");
+  });
+
+  test("a listed bot still needs a mention in this bot's own thread, and unlisted people stay out", async () => {
+    const gate = build(access({ daily: { requireMention: true, allowFrom: [founder, peer] } }));
+    const bot = { id: peer, bot: true };
+    expect(await action(gate, msg({ ownerId: self, author: bot }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: self, author: bot, pings: [self] }))).toBe("deliver");
+    const unlisted = { id: stranger, bot: false };
+    expect(await action(gate, msg({ ownerId: self, author: unlisted }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: self, author: unlisted, pings: [self] }))).toBe("drop");
+  });
+
+  test("a group without allowFrom keeps the old thread gate", async () => {
+    const gate = build(access({ daily: { requireMention: true, allowFrom: [] } }));
+    expect(await action(gate, msg({ ownerId: self }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, content: "Ariel 那份呢" }))).toBe("deliver");
   });
 });
