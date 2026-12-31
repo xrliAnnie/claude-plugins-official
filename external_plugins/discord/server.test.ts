@@ -453,14 +453,18 @@ describe("FLY-8941 real gate() — threads of a group that names people in allow
       "resolveGroupMentionPatterns", "recentSentIds", `${gateCode}; return gate`)(
       () => current, () => false, () => {}, { DM: 1 }, undefined, { user: { id: self } },
       resolveGroupMentionPatterns, new Set(sent));
-  const msg = (opts: { ownerId?: string | null; thread?: boolean; author?: { id: string; bot: boolean }; content?: string; pings?: string[]; refId?: string; refAuthor?: string } = {}) => {
+  const msg = (opts: { ownerId?: string | null; thread?: boolean; author?: { id: string; bot: boolean }; content?: string; pings?: string[]; everyone?: boolean; refId?: string; refAuthor?: string } = {}) => {
     const thread = opts.thread ?? true;
     return {
       id: "900000000000000003", channelId: thread ? "thread-1" : "daily", content: opts.content ?? "hello",
       author: opts.author ?? { id: founder, bot: false },
       channel: { type: thread ? 11 : 0, isThread: () => thread, parentId: thread ? "daily" : null, ownerId: thread ? opts.ownerId ?? null : null },
-      // Discord's own list: direct @, @everyone, a role, or a reply that pings.
-      mentions: { has: (user: { id: string }) => (opts.pings ?? []).includes(user.id) },
+      // As discord.js does it: `users` holds direct @s and pinging replies; `has`
+      // also answers true for @everyone, @here and a role ping.
+      mentions: {
+        users: new Set(opts.pings ?? []),
+        has: (user: { id: string }) => opts.everyone === true || (opts.pings ?? []).includes(user.id),
+      },
       reference: opts.refId ? { messageId: opts.refId } : null,
       fetchReference: async () => ({ author: { id: opts.refAuthor ?? peer } }),
     };
@@ -477,6 +481,14 @@ describe("FLY-8941 real gate() — threads of a group that names people in allow
     expect(await action(gate, msg({ ownerId: peer }))).toBe("drop");
     expect(await action(gate, msg({ ownerId: peer, content: "Ariel 那份呢" }))).toBe("drop");
     expect(await action(gate, msg({ ownerId: peer, pings: [self] }))).toBe("deliver");
+  });
+
+  test("an everyone or role ping does not call this bot into another bot's thread", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ ownerId: peer, everyone: true }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: self, everyone: true }))).toBe("deliver");
+    // The channel top level keeps counting it.
+    expect(await action(gate, msg({ thread: false, everyone: true }))).toBe("deliver");
   });
 
   test("a thread the person opened herself, or with an unknown owner, needs the mention too", async () => {
