@@ -66,7 +66,7 @@ In channels with `requireMention: true`, any of the following triggers the bot:
 - A reply to one of the bot's recent messages
 - A match against any regex in `mentionPatterns`
 
-Threads of a channel whose `allowFrom` lists people follow the thread's owner instead. In a thread this bot opened, the listed people are heard without a mention (bots still need one). In any other thread only Discord's own mention counts (an @, or a reply that pings): a name in the text or a forwarded message of the bot does not.
+Threads of a channel whose `allowFrom` lists people follow the thread's owner instead. In a thread this bot opened, the listed people are heard without a mention (bots still need one). In any other thread only a mention of this bot itself counts (an @ of it, or a reply that pings it): an @everyone, @here or role ping, a name in the text or a forwarded message of the bot does not.
 
 Example regex setup for a nickname trigger:
 

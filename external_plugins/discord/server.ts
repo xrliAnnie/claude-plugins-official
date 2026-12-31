@@ -976,9 +976,10 @@ async function gate(msg: Message): Promise<GateResult> {
   if (requireMention) {
     if (msg.channel.isThread() && groupAllowFrom.length > 0 && client.user) {
       // FLY-8941: a group that names people in allowFrom routes its threads by who opened them.
-      // The opener hears those people without an @; anyone else needs Discord's own mention.
+      // The opener hears those people without an @; anyone else needs a mention of this bot
+      // itself (an @ or a reply that pings), not an everyone or role ping.
       const mine = msg.channel.ownerId === client.user.id && !msg.author.bot
-      if (!mine && !msg.mentions.has(client.user)) return { action: 'drop' }
+      if (!mine && !msg.mentions.users.has(client.user.id)) return { action: 'drop' }
     } else if (!(await isMentioned(msg, resolveGroupMentionPatterns(policy, access)))) {
       return { action: 'drop' }
     }
