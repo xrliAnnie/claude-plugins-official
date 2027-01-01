@@ -4,7 +4,9 @@ import { EventEmitter } from "node:events";
 import { roundtableParentReplyHint } from "./roundtable-thread-policy";
 import { SelfAuthorFilter, attachSelfAuthorFilter } from "./self-author-filter";
 import { AdmissionMemo, createIntakePipeline } from "./inbound-catchup";
+import { resolveGroupMentionPatterns } from "./mention-patterns";
 import { createThreadBudgetStore, decideDecisionRoomThreadHandling, decideTopicThreadHandling, isDecisionRoomThread, isRoundtableTopicThread, seedThreadBudget } from "./roundtable-thread-policy";
+import { sendReplyChunks, shouldSilenceReplyPing } from "./reply-send";
 
 // Exercise the real server functions without opening Discord or the MCP process.
 const source = readFileSync(new URL("./server.ts", import.meta.url), "utf8");
@@ -27,8 +29,8 @@ describe("choice A server wiring", () => {
     const stop = source.indexOf("          replyRetryOpts,", start) + "          replyRetryOpts,".length;
     const snippet = source.slice(start, stop) + "\n); return sentIds";
     const compiled = new Bun.Transpiler({ loader: "ts" }).transformSync(`async function options() { ${snippet} }`);
-    const build = new Function("RT_CFG", "chat_id", "reply_to", "access", "chunk", "text", "limit", "mode", "sendReplyChunks", "files", "replyRetryOpts", `${compiled}; return options`);
-    const options = (channel: string) => build({ channelId: "parent" }, channel, "123", { replyToMode }, () => ["a", "b"], "text", 1900, "length", async (_send: unknown, _chunks: unknown, opts: unknown) => opts, [], {})();
+    const build = new Function("RT_CFG", "chat_id", "reply_to", "access", "chunk", "text", "limit", "mode", "sendReplyChunks", "files", "replyRetryOpts", "ch", "policy", "FOUNDER_ID", "shouldSilenceReplyPing", `${compiled}; return options`);
+    const options = (channel: string) => build({ channelId: "parent" }, channel, "123", { replyToMode }, () => ["a", "b"], "text", 1900, "length", async (_send: unknown, _chunks: unknown, opts: unknown) => opts, [], {}, { id: channel, isThread: () => false }, {}, undefined, shouldSilenceReplyPing)();
     expect(await options("parent")).toMatchObject({ replyMode: "all", reply_to: "123", failIfNotExists: true });
     expect(await options("other")).toMatchObject({ replyMode: replyToMode });
     expect(await options("other")).not.toHaveProperty("failIfNotExists");
@@ -432,5 +434,238 @@ describe("FLY-6555 server wiring of the closeout note", () => {
     const after = source.slice(source.indexOf("  const inboundMeta"));
     expect(after).toContain("text: inboundText,");
     expect(after).toContain("content: inboundText,");
+  });
+});
+
+describe("FLY-8941 real gate() — threads of a group that names people in allowFrom", () => {
+  const start = source.indexOf("async function gate(msg: Message): Promise<GateResult> {");
+  const end = source.indexOf("\n// The /discord:access skill", start);
+  const gateCode = new Bun.Transpiler({ loader: "ts" }).transformSync(source.slice(start, end));
+  const self = "100000000000000001";
+  const peer = "100000000000000002";
+  const founder = "100000000000000009";
+  const stranger = "100000000000000007";
+  const access = (groups: Record<string, unknown>) => ({ dmPolicy: "allowlist", allowFrom: [], groups, pending: {}, mentionPatterns: ["\\bAriel\\b"] });
+  const daily = { requireMention: true, allowFrom: [founder] };
+  // The real isMentioned runs too: names, reply references and forwards must all
+  // be judged by the code the gate actually calls.
+  const build = (current: ReturnType<typeof access>, sent: string[] = []) =>
+    new Function("loadAccess", "pruneExpired", "saveAccess", "ChannelType", "RT_CFG", "client",
+      "resolveGroupMentionPatterns", "recentSentIds", `${gateCode}; return gate`)(
+      () => current, () => false, () => {}, { DM: 1 }, undefined, { user: { id: self } },
+      resolveGroupMentionPatterns, new Set(sent));
+  const msg = (opts: { ownerId?: string | null; thread?: boolean; author?: { id: string; bot: boolean }; content?: string; pings?: string[]; everyone?: boolean; refId?: string; refAuthor?: string } = {}) => {
+    const thread = opts.thread ?? true;
+    return {
+      id: "900000000000000003", channelId: thread ? "thread-1" : "daily", content: opts.content ?? "hello",
+      author: opts.author ?? { id: founder, bot: false },
+      channel: { type: thread ? 11 : 0, isThread: () => thread, parentId: thread ? "daily" : null, ownerId: thread ? opts.ownerId ?? null : null },
+      // As discord.js does it: `users` holds direct @s and pinging replies; `has`
+      // also answers true for @everyone, @here and a role ping.
+      mentions: {
+        users: new Set(opts.pings ?? []),
+        has: (user: { id: string }) => opts.everyone === true || (opts.pings ?? []).includes(user.id),
+      },
+      reference: opts.refId ? { messageId: opts.refId } : null,
+      fetchReference: async () => ({ author: { id: opts.refAuthor ?? peer } }),
+    };
+  };
+  const action = async (gate: (m: unknown) => Promise<{ action: string }>, m: unknown) => (await gate(m)).action;
+
+  test("a thread this bot opened delivers a listed person without @", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ ownerId: self }))).toBe("deliver");
+  });
+
+  test("a thread another bot opened needs Discord's own mention: a name in the text is not one", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ ownerId: peer }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, content: "Ariel 那份呢" }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, pings: [self] }))).toBe("deliver");
+  });
+
+  test("an everyone or role ping does not call this bot into another bot's thread", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ ownerId: peer, everyone: true }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: self, everyone: true }))).toBe("deliver");
+    // The channel top level keeps counting it.
+    expect(await action(gate, msg({ thread: false, everyone: true }))).toBe("deliver");
+  });
+
+  test("a thread the person opened herself, or with an unknown owner, needs the mention too", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ ownerId: founder }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: null }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: founder, pings: [self] }))).toBe("deliver");
+  });
+
+  test("in another bot's thread, forwarding or quietly quoting this bot's message is not a mention", async () => {
+    const gate = build(access({ daily }), ["800000000000000001"]);
+    const forward = msg({ ownerId: peer, content: "", refId: "800000000000000001", refAuthor: self });
+    expect(await action(gate, forward)).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, refId: "800000000000000001", refAuthor: self }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, refId: "800000000000000001", refAuthor: self, pings: [self] }))).toBe("deliver");
+  });
+
+  test("a name in the text still calls this bot at the top level of the same channel", async () => {
+    const gate = build(access({ daily }));
+    expect(await action(gate, msg({ thread: false, content: "Ariel 今天的呢" }))).toBe("deliver");
+    expect(await action(gate, msg({ thread: false }))).toBe("drop");
+  });
+
+  test("a listed bot still needs a mention in this bot's own thread, and unlisted people stay out", async () => {
+    const gate = build(access({ daily: { requireMention: true, allowFrom: [founder, peer] } }));
+    const bot = { id: peer, bot: true };
+    expect(await action(gate, msg({ ownerId: self, author: bot }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: self, author: bot, pings: [self] }))).toBe("deliver");
+    const unlisted = { id: stranger, bot: false };
+    expect(await action(gate, msg({ ownerId: self, author: unlisted }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: self, author: unlisted, pings: [self] }))).toBe("drop");
+  });
+
+  test("a group without allowFrom keeps the old thread gate", async () => {
+    const gate = build(access({ daily: { requireMention: true, allowFrom: [] } }));
+    expect(await action(gate, msg({ ownerId: self }))).toBe("drop");
+    expect(await action(gate, msg({ ownerId: peer, content: "Ariel 那份呢" }))).toBe("deliver");
+  });
+});
+
+// FLY-8849 — run the real tool handler and the real guard call, with Discord and
+// the Bridge stubbed.
+describe("FLY-8849 the reply tool and the founder ping list", () => {
+  const founder = "400000000000000004";
+  const listed = "111111111111111111";
+  const offList = "222222222222222222";
+  const compile = (code: string) => new Bun.Transpiler({ loader: "ts" }).transformSync(code);
+  const section = (from: string, to: string) => {
+    const start = source.indexOf(from);
+    const stop = source.indexOf(to, start);
+    expect(start).toBeGreaterThan(-1);
+    expect(stop).toBeGreaterThan(start);
+    return source.slice(start, stop + to.length);
+  };
+  const guardCode = compile(section("async function callReplyGuard(", "\n}\n"));
+  const handlerCode = compile(
+    section("mcp.setRequestHandler(CallToolRequestSchema, async req => {", "\n})\n")
+      .replace("mcp.setRequestHandler(CallToolRequestSchema, async req => {", "const handler = async req => {")
+      .replace(/\n\}\)\n$/, "\n}\n"),
+  );
+
+  function fixture(options: { guard?: () => Promise<Response>; replyToMode?: string; issueToken?: boolean } = {}) {
+    const sent: unknown[] = [];
+    const edits: unknown[] = [];
+    const reads: string[] = [];
+    const guardCalls: string[] = [];
+    const authors: Record<string, string> = { "from-founder": founder, "from-lead": "555555555555555555" };
+    const channel = (id: string, parentId: string | null) => ({
+      id,
+      parentId,
+      isThread: () => parentId !== null,
+      send: async (payload: unknown) => { sent.push(payload); return { id: `sent-${sent.length}` }; },
+      messages: {
+        fetch: async (messageId: string) => {
+          reads.push(messageId);
+          if (!authors[messageId]) throw new Error("Unknown Message");
+          return { author: { id: authors[messageId] }, edit: async (text: string) => { edits.push(text); return { id: messageId }; } };
+        },
+      },
+    });
+    let answer = options.guard ?? (async () => Response.json({ allow: true, founderPingChannels: [listed] }));
+    const callReplyGuard = new Function("process", "fetch", "localHasIssueToken", "isCoreChannel", `${guardCode}; return callReplyGuard`)(
+      { env: { BRIDGE_URL: "http://bridge", TEAMLEAD_API_TOKEN: "t", LEAD_ID: "l", PROJECT_NAME: "p" }, stderr: { write() {} } },
+      async (_url: string, init: RequestInit) => { guardCalls.push(String(init.body)); return answer(); },
+      () => !!options.issueToken,
+      () => false,
+    );
+    const deps: Record<string, unknown> = {
+      resetTypingIdle: () => {}, stopTypingKeepalive: () => {},
+      resolveOutboundText: (args: { text: string }) => ({ text: args.text }),
+      shouldStripRoundtableReplyTo: () => false, rtRedirectedSource: new Set(), rtMemberThreads: new Set(),
+      callReplyGuard, guardDenyResult: (deny: unknown) => deny, RT_CFG: undefined,
+      fetchAllowedChannel: async (id: string) =>
+        id === "thread-under-listed" ? channel(id, listed) : id === "thread-off-list" ? channel(id, offList) : channel(id, null),
+      assertSendable: () => {}, statSync: () => ({ size: 1 }), MAX_ATTACHMENT_BYTES: 1,
+      loadAccess: () => ({ replyToMode: options.replyToMode }), MAX_CHUNK_LIMIT: 2000,
+      chunk: (text: string) => text.split("|"), sendReplyChunks,
+      gatewayHealth: { trackedSend: (_id: string, send: () => Promise<unknown>) => send() },
+      replyRetryOpts: { maxRetries: 0, baseMs: 1, capMs: 1, sleep: async () => {}, jitterRand: () => 0 },
+      noteSent: () => {}, shouldSeedInitiatorBudget: () => false, seedThreadBudget: () => {}, rtBudget: {},
+      shouldSilenceReplyPing, FOUNDER_ID: founder,
+    };
+    const handler = new Function(...Object.keys(deps), `${handlerCode}; return handler`)(...Object.values(deps));
+    return {
+      sent, edits, reads, guardCalls,
+      setGuard: (next: () => Promise<Response>) => { answer = next; },
+      call: (name: string, args: Record<string, unknown>) => handler({ params: { name, arguments: args } }),
+    };
+  }
+  const quiet = { parse: ["users", "roles", "everyone"], repliedUser: false };
+  const reference = (messageReference: string) => ({ messageReference, failIfNotExists: false });
+
+  test.each([offList, "thread-off-list"])("off the list (%s) a founder quote does not ping her", async (chat_id) => {
+    const f = fixture();
+    await f.call("reply", { chat_id, text: "a|b", reply_to: "from-founder" });
+    expect(f.sent).toEqual([
+      { content: "a", reply: reference("from-founder"), allowedMentions: quiet },
+      { content: "b" },
+    ]);
+  });
+
+  test.each([
+    ["quoting another Lead", { chat_id: offList, reply_to: "from-lead" }],
+    ["a listed channel", { chat_id: listed, reply_to: "from-founder" }],
+    ["a thread under a listed channel", { chat_id: "thread-under-listed", reply_to: "from-founder" }],
+    ["a quoted message that cannot be read", { chat_id: offList, reply_to: "gone" }],
+  ])("sends exactly what it sends today for %s", async (_label, args) => {
+    const f = fixture();
+    await f.call("reply", { ...args, text: "a" });
+    expect(f.sent).toEqual([{ content: "a", reply: reference(args.reply_to) }]);
+  });
+
+  test("keeps today's ping when this call got no list, even after one that did", async () => {
+    const f = fixture();
+    await f.call("reply", { chat_id: offList, text: "a", reply_to: "from-founder" });
+    for (const answer of [
+      async () => Response.json({ allow: true }),
+      async () => { throw new Error("bridge down"); },
+      async () => new Response("", { status: 404 }),
+    ]) {
+      f.setGuard(answer);
+      f.sent.length = 0;
+      await f.call("reply", { chat_id: offList, text: "a", reply_to: "from-founder" });
+      expect(f.sent).toEqual([{ content: "a", reply: reference("from-founder") }]);
+    }
+  });
+
+  test("a guard answer of null still allows an issue-bearing reply, as before", async () => {
+    const f = fixture({ guard: async () => Response.json(null), issueToken: true });
+    await f.call("reply", { chat_id: offList, text: "a", reply_to: "from-founder" });
+    expect(f.sent).toEqual([{ content: "a", reply: reference("from-founder") }]);
+  });
+
+  test("an edit running between a reply's guard call and its send changes nothing", async () => {
+    const f = fixture();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    f.setGuard(async () => { await held; return Response.json({ allow: true, founderPingChannels: [listed] }); });
+    const reply = f.call("reply", { chat_id: offList, text: "a", reply_to: "from-founder" });
+    f.setGuard(async () => Response.json({ allow: true, founderPingChannels: [offList] }));
+    await f.call("edit_message", { chat_id: offList, message_id: "from-lead", text: "later" });
+    release();
+    await reply;
+    expect(f.edits).toEqual(["later"]);
+    expect(f.sent).toEqual([{ content: "a", reply: reference("from-founder"), allowedMentions: quiet }]);
+  });
+
+  test("replyToMode off neither quotes nor reads the original", async () => {
+    const f = fixture({ replyToMode: "off" });
+    await f.call("reply", { chat_id: offList, text: "a", reply_to: "from-founder" });
+    expect(f.sent).toEqual([{ content: "a" }]);
+    expect(f.reads).toEqual([]);
+  });
+
+  test("no longer asks Leads to send a new message so the founder's device pings", () => {
+    expect(source).not.toContain("device pings");
+    expect(source).toContain("Edits don\\'t trigger push notifications.");
   });
 });
